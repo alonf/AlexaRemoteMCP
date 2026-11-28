@@ -1,13 +1,17 @@
 diff --git a/node_modules/alexa-remote2/alexa-remote.js b/node_modules/alexa-remote2/alexa-remote.js
-index f90b5e6..9f913da 100644
+index f90b5e6..9c63c74 100644
 --- a/node_modules/alexa-remote2/alexa-remote.js
 +++ b/node_modules/alexa-remote2/alexa-remote.js
-@@ -105,6 +105,14 @@ const SmartHomeEndpointsGraphQlQuery = `query Endpoints {
+@@ -105,6 +105,18 @@ const SmartHomeEndpointsGraphQlQuery = `query Endpoints {
  
  class AlexaRemote extends EventEmitter {
  
 +    static get connectivityProofPatchVersion() {
 +        return 1;
++    }
++
++    static get personalProofPatchVersion() {
++        return 2;
 +    }
 +
 +    static get connectivityProofAuthGuardVersion() {
@@ -17,7 +21,7 @@ index f90b5e6..9f913da 100644
      constructor() {
          super();
  
-@@ -210,6 +218,9 @@ class AlexaRemote extends EventEmitter {
+@@ -210,6 +222,9 @@ class AlexaRemote extends EventEmitter {
  
          const self = this;
          function getCookie(callback) {
@@ -27,7 +31,7 @@ index f90b5e6..9f913da 100644
              if (!self.cookie) {
                  self._options.logger && self._options.logger('Alexa-Remote: No cookie given, generate one');
                  self._options.cookieJustCreated = true;
-@@ -235,6 +246,7 @@ class AlexaRemote extends EventEmitter {
+@@ -235,6 +250,7 @@ class AlexaRemote extends EventEmitter {
                          if (err || !res) {
                              self._options.logger && self._options.logger('Alexa-Remote: Error from refreshing cookies');
                              self.cookie = null;
@@ -35,7 +39,7 @@ index f90b5e6..9f913da 100644
                              return getCookie(callback); // error on refresh
                          }
                          self.setCookie(res); // update
-@@ -261,6 +273,9 @@ class AlexaRemote extends EventEmitter {
+@@ -261,6 +277,9 @@ class AlexaRemote extends EventEmitter {
                  }
                  this._options.logger && this._options.logger(`Alexa-Remote: Authentication checked: ${authenticated}`);
                  if ((!authenticated && !this._options.cookieJustCreated) || !this.macDms) {
@@ -45,7 +49,7 @@ index f90b5e6..9f913da 100644
                      this._options.logger && !this.macDms && this._options.logger('Alexa-Remote: JWT missing, forcing a refresh ...');
                      this._options.logger && this._options.logger('Alexa-Remote: Cookie was set, but authentication invalid');
                      delete this._options.cookie;
-@@ -274,7 +289,7 @@ class AlexaRemote extends EventEmitter {
+@@ -274,7 +293,7 @@ class AlexaRemote extends EventEmitter {
                      clearTimeout(this.cookieRefreshTimeout);
                      this.cookieRefreshTimeout = null;
                  }
@@ -54,8 +58,12 @@ index f90b5e6..9f913da 100644
                      this.cookieRefreshTimeout = setTimeout(() => {
                          this.cookieRefreshTimeout = null;
                          this._options.cookie = this.cookieData;
-@@ -1199,6 +1214,9 @@ class AlexaRemote extends EventEmitter {
-                 this._options.logger && this._options.logger(`Alexa-Remote: Authentication check returned error: ${err}. Still try request`);
+@@ -1196,9 +1215,12 @@ class AlexaRemote extends EventEmitter {
+                 return this.httpsGetCall(path, callback, flags);
+             }
+             else if (err && authenticated === null) {
+-                this._options.logger && this._options.logger(`Alexa-Remote: Authentication check returned error: ${err}. Still try request`);
++                !(flags && flags.proofPrivate) && this._options.logger && this._options.logger(`Alexa-Remote: Authentication check returned error: ${err}. Still try request`);
                  return this.httpsGetCall(path, callback, flags);
              }
 +            if (this._options.proofNoImplicitAuth) {
@@ -64,20 +72,188 @@ index f90b5e6..9f913da 100644
              this._options.logger && this._options.logger('Alexa-Remote: Authentication check Error, try re-init');
              delete this._options.csrf;
              delete this._options.cookie;
-@@ -1227,6 +1245,12 @@ class AlexaRemote extends EventEmitter {
+@@ -1226,7 +1248,30 @@ class AlexaRemote extends EventEmitter {
+     }
  
      httpsGetCall(path, callback, flags = {}) {
++        const proofStarted = Date.now();
++        const proofDiagnostic = event => {
++            if (typeof flags.proofDiagnostic === 'function') {
++                try { flags.proofDiagnostic(event); } catch (_) { /* Diagnostics must not affect requests. */ }
++            }
++        };
          const handleResponse = (err, res, body) => {
++            if (res && Number.isInteger(res.statusCode)) {
++                proofDiagnostic({ kind: 'response', status: res.statusCode, elapsedMs: Date.now() - proofStarted });
++            }
++            if (flags.proofSkipThrottleRetry &&
++                ((res && res.statusCode === 429) ||
++                    (body && (body.includes('ThrottlingException') || body.includes('Rate exceeded') || body.includes('Too many requests'))))) {
++                return callback(new Error('Read throttled'), null);
++            }
 +            if (flags.proofSafeWrite) {
 +                if (err || !res || typeof res.statusCode !== 'number' || res.statusCode < 200 || res.statusCode >= 300 || (!body && !flags.proofEmptyBodyOk) ||
 +                    (body && (body.includes('ThrottlingException') || body.includes('Rate exceeded') || body.includes('Too many requests')))) {
-+                    return callback(new Error('Uncertain write response status=' + (res && res.statusCode) + ' err=' + (err && err.code) + ' retry-after=' + (res && res.headers && res.headers['retry-after']) + ' reqid=' + (res && res.headers && res.headers['x-amzn-requestid']) + ' body=' + String(body || '').replace(/\s+/g, ' ').slice(0, 160)), null);
++                    if (flags.proofPrivate && typeof flags.proofPrivateError === 'function' && res && res.statusCode >= 400) {
++                        try { flags.proofPrivateError(body, res.headers && res.headers['x-amzn-errortype']); } catch (_) { /* Diagnostics must not affect requests. */ }
++                    }
++                    return callback(new Error('Uncertain write response status=' + (res && res.statusCode) + ' err=' + (err && err.code) + ' retry-after=' + (res && res.headers && res.headers['retry-after']) + ' reqid=' + (res && res.headers && res.headers['x-amzn-requestid']) + ' body=' + (flags.proofPrivate ? '[redacted]' : String(body || '').replace(/\s+/g, ' ').slice(0, 160))), null);
 +                }
 +            }
              if (!err && typeof res.statusCode === 'number' && res.statusCode === 401) {
                  this._options.logger && this._options.logger('Alexa-Remote: Response: 401 Unauthorized');
                  return callback(new Error('401 Unauthorized'), null);
-@@ -2520,7 +2544,9 @@ class AlexaRemote extends EventEmitter {
+@@ -1235,7 +1277,9 @@ class AlexaRemote extends EventEmitter {
+             if (!err && typeof res.statusCode === 'number' && res.statusCode === 503 && !flags.isRetry) {
+                 this._options.logger && this._options.logger('Alexa-Remote: Response: 503 ... Retrying once');
+                 flags.isRetry = true;
+-                return setTimeout(() => this.httpsGetCall(path, callback, flags), Math.floor(Math.random() * 500) + 500);
++                const delay = Math.floor(Math.random() * 500) + 500;
++                proofDiagnostic({ kind: 'retry', reason: 'unavailable', delayMs: delay });
++                return setTimeout(() => this.httpsGetCall(path, callback, flags), delay);
+             }
+ 
+             if (err || !body) { // Method 'DELETE' may return HTTP STATUS 200 without body
+@@ -1258,7 +1302,7 @@ class AlexaRemote extends EventEmitter {
+                     return;
+                 }
+ 
+-                this._options.logger && this._options.logger(`Alexa-Remote: Response: No/Invalid JSON : ${body}`);
++                !flags.proofPrivate && this._options.logger && this._options.logger(`Alexa-Remote: Response: No/Invalid JSON : ${body}`);
+                 if ((body.includes('ThrottlingException')  || body.includes('Rate exceeded') || body.includes('Too many requests')) && !flags.isRetry) {
+                     let delay = Math.floor(Math.random() * 3000) + 10000;
+                     if (body.includes('Too many requests')) {
+@@ -1266,6 +1310,7 @@ class AlexaRemote extends EventEmitter {
+                     }
+                     this._options.logger && this._options.logger(`Alexa-Remote: rate exceeded response ... Retrying once in ${delay}ms`);
+                     flags.isRetry = true;
++                    proofDiagnostic({ kind: 'retry', reason: 'throttled', delayMs: delay });
+                     return setTimeout(() => this.httpsGetCall(path, callback, flags), delay);
+                 }
+                 callback && callback(new Error('no JSON'), body);
+@@ -1276,7 +1321,7 @@ class AlexaRemote extends EventEmitter {
+             // TODO maybe handle the case of "non HTTP 200 responses" better and return accordingly?
+             // maybe set err AND body?
+             // add x-amzn-ErrorType header to err? (e.g. 400 on /player: ExpiredPlayQueueException:http://internal.amazon.com/coral/com.amazon.dee.web.coral.model/)
+-            this._options.logger && this._options.logger(`Alexa-Remote: Response: ${JSON.stringify(ret)}`);
++            !flags.proofPrivate && this._options.logger && this._options.logger(`Alexa-Remote: Response: ${JSON.stringify(ret)}`);
+             if ((body.includes('ThrottlingException') || body.includes('Rate exceeded') || body.includes('Too many requests')) && !flags.isRetry) {
+                 let delay = Math.floor(Math.random() * 3000) + 10000;
+                 if (body.includes('Too many requests')) {
+@@ -1284,6 +1329,7 @@ class AlexaRemote extends EventEmitter {
+                 }
+                 this._options.logger && this._options.logger(`Alexa-Remote: rate exceeded response ... Retrying once in ${delay}ms`);
+                 flags.isRetry = true;
++                proofDiagnostic({ kind: 'retry', reason: 'throttled', delayMs: delay });
+                 return setTimeout(() => this.httpsGetCall(path, callback, flags), delay);
+             }
+             callback(null, ret);
+@@ -1351,7 +1397,7 @@ class AlexaRemote extends EventEmitter {
+         delete logOptions.headers.authorization;
+         delete logOptions.headers.authority;
+         delete logOptions.headers['user-agent'];
+-        this._options.logger && this._options.logger(`Alexa-Remote: Sending Request with ${JSON.stringify(logOptions)} ${options.authorization ? '+AccessToken' : ''}${(options.method === 'POST' || options.method === 'PUT' || options.method === 'DELETE') ? ` and data=${flags.data}` : ''}`);
++        !flags.proofPrivate && this._options.logger && this._options.logger(`Alexa-Remote: Sending Request with ${JSON.stringify(logOptions)} ${options.authorization ? '+AccessToken' : ''}${(options.method === 'POST' || options.method === 'PUT' || options.method === 'DELETE') ? ` and data=${flags.data}` : ''}`);
+ 
+         let req;
+         let responseReceived = false;
+@@ -1373,7 +1419,7 @@ class AlexaRemote extends EventEmitter {
+                                 if (typeof callback === 'function') {
+                                     handleResponse(err, res, decoded && decoded.toString());
+                                 } else {
+-                                    this._options.logger && this._options.logger(`Alexa-Remote: Response Status ${res.statusCode}: ${decoded && decoded.toString()}`);
++                                    !flags.proofPrivate && this._options.logger && this._options.logger(`Alexa-Remote: Response Status ${res.statusCode}: ${decoded && decoded.toString()}`);
+                                 }
+                             });
+                         } else if (encoding === 'deflate') {
+@@ -1381,21 +1427,22 @@ class AlexaRemote extends EventEmitter {
+                                 if (typeof callback === 'function') {
+                                     handleResponse(err, res, decoded && decoded.toString());
+                                 } else {
+-                                    this._options.logger && this._options.logger(`Alexa-Remote: Response Status ${res.statusCode}: ${decoded && decoded.toString()}`);
++                                    !flags.proofPrivate && this._options.logger && this._options.logger(`Alexa-Remote: Response Status ${res.statusCode}: ${decoded && decoded.toString()}`);
+                                 }
+                             });
+                         } else {
+                             if (typeof callback === 'function') {
+                                 handleResponse(null, res, resBuffer.toString());
+                             } else {
+-                                this._options.logger && this._options.logger(`Alexa-Remote: Response Status ${res.statusCode}: ${resBuffer.toString()}`);
++                                !flags.proofPrivate && this._options.logger && this._options.logger(`Alexa-Remote: Response Status ${res.statusCode}: ${resBuffer.toString()}`);
+                             }
+                         }
+                     }
+                 });
+             });
+         } catch(err) {
+-            this._options.logger && this._options.logger(`Alexa-Remote: Response: Exception: ${err}`);
++            proofDiagnostic({ kind: 'error', reason: 'network' });
++            !flags.proofPrivate && this._options.logger && this._options.logger(`Alexa-Remote: Response: Exception: ${err}`);
+             if (typeof callback === 'function'/* && callback.length >= 2*/) {
+                 callback (err, null);
+                 callback = null;
+@@ -1404,8 +1451,9 @@ class AlexaRemote extends EventEmitter {
+         }
+ 
+         req.on('error', (e) => {
+-            this._options.logger && this._options.logger(`Alexa-Remote: Response: Error: ${e}`);
++            !flags.proofPrivate && this._options.logger && this._options.logger(`Alexa-Remote: Response: Error: ${e}`);
+             if (!responseReceived && typeof callback === 'function'/* && callback.length >= 2*/) {
++                proofDiagnostic({ kind: 'error', reason: 'network' });
+                 callback (e, null);
+                 callback = null;
+             }
+@@ -1413,6 +1461,7 @@ class AlexaRemote extends EventEmitter {
+ 
+         req.on('timeout', () => {
+             if (!responseReceived && typeof callback === 'function'/* && callback.length >= 2*/) {
++                proofDiagnostic({ kind: 'error', reason: 'timeout' });
+                 this._options.logger && this._options.logger('Alexa-Remote: Response: Timeout');
+                 callback (new Error('Timeout'), null);
+                 callback = null;
+@@ -1421,6 +1470,7 @@ class AlexaRemote extends EventEmitter {
+ 
+         req.on('close', () => {
+             if (!responseReceived && typeof callback === 'function'/* && callback.length >= 2*/) {
++                proofDiagnostic({ kind: 'error', reason: 'closed' });
+                 this._options.logger && this._options.logger('Alexa-Remote: Response: Closed');
+                 callback (new Error('Connection Closed'), null);
+                 callback = null;
+@@ -1458,7 +1508,7 @@ class AlexaRemote extends EventEmitter {
+     }
+ 
+     getDevices(callback) {
+-        this.httpsGet('/api/devices-v2/device?cached=true&_=%t', callback);
++        this.httpsGet('/api/devices-v2/device?cached=true&_=%t', callback, { proofPrivate: true });
+     }
+ 
+     getCards(limit, beforeCreationTime, callback) {
+@@ -1528,6 +1578,7 @@ class AlexaRemote extends EventEmitter {
+     getListsV2(callback) {
+         // request options
+         const request = {
++            'proofPrivate': true,
+             'method': 'POST',
+             'data': JSON.stringify({
+                 listAttributesToAggregate:[
+@@ -1649,6 +1700,7 @@ class AlexaRemote extends EventEmitter {
+         const limit = options.limit || 100;
+ 
+         const request = {
++            'proofPrivate': true,
+             'method': 'POST',
+             'data': JSON.stringify({
+                 itemAttributesToProject:['quantity',/*'speakerId','asinInfo',*/'note',/*'dealInfo'*/],
+@@ -1792,7 +1844,7 @@ class AlexaRemote extends EventEmitter {
+             cached = true;
+         }
+         if (cached === undefined) cached = true;
+-        this.httpsGet(`/api/notifications?cached=${cached}&_=%t`, callback);
++        this.httpsGet(`/api/notifications?cached=${cached}&_=%t`, callback, { proofPrivate: true });
+     }
+ 
+     getNotificationSounds(serialOrName, alertType, callback) {
+@@ -2520,7 +2572,9 @@ class AlexaRemote extends EventEmitter {
                  deviceType: dev.deviceType,
                  enabled: enabled
              }),
@@ -88,7 +264,7 @@ index f90b5e6..9f913da 100644
          };
          this.httpsGet(`/api/dnd/status`, callback, flags);
      }
-@@ -3072,7 +3098,10 @@ class AlexaRemote extends EventEmitter {
+@@ -3072,7 +3126,10 @@ class AlexaRemote extends EventEmitter {
              callback,
              {
                  method: 'POST',
@@ -100,14 +276,44 @@ index f90b5e6..9f913da 100644
              }
          );
      }
-@@ -3644,7 +3673,9 @@ class AlexaRemote extends EventEmitter {
+@@ -3566,7 +3623,7 @@ class AlexaRemote extends EventEmitter {
+         this.httpsGet('/api/phoenix/discovery', callback, flags);
+     }
+ 
+-    querySmarthomeDevices(toQuery, entityType, maxTimeout, callback) {
++    querySmarthomeDevices(toQuery, entityType, maxTimeout, callback, diagnostic, skipThrottleRetry) {
+         if (typeof maxTimeout === 'function') {
+             callback = maxTimeout;
+             maxTimeout = null;
+@@ -3595,7 +3652,9 @@ class AlexaRemote extends EventEmitter {
+             data: JSON.stringify ({
+                 'stateRequests': reqArr
+             }),
+-            timeout: Math.min(maxTimeout || 60000, Math.max(15000, toQuery.length * 200))
++            timeout: Math.min(maxTimeout || 60000, Math.max(15000, toQuery.length * 200)),
++            proofDiagnostic: diagnostic,
++            proofSkipThrottleRetry: skipThrottleRetry === true
+         };
+ 
+ 
+@@ -3624,7 +3683,7 @@ class AlexaRemote extends EventEmitter {
+         */
+     }
+ 
+-    executeSmarthomeDeviceAction(entityIds, parameters, entityType, callback) {
++    executeSmarthomeDeviceAction(entityIds, parameters, entityType, callback, diagnostic) {
+         if (typeof entityType === 'function') {
+             callback = entityType;
+             entityType = 'APPLIANCE'; // other value 'GROUP'
+@@ -3644,7 +3703,10 @@ class AlexaRemote extends EventEmitter {
              method: 'PUT',
              data: JSON.stringify ({
                  'controlRequests': reqArr
 -            })
 +            }),
 +            proofSafeWrite: true,
-+            isRetry: true
++            isRetry: true,
++            proofDiagnostic: diagnostic
          };
          this.httpsGet(`/api/phoenix/state`, callback, flags);
          /*

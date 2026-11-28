@@ -1,4 +1,5 @@
 import type { AlexaAdapter } from './alexa-adapter.js';
+import type { AlexaTransportDiagnostic, StateReadOptions } from './ports.js';
 
 export type FamilyName = 'echo' | 'smartHome' | 'groups' | 'routines';
 export type FamilyResult =
@@ -130,9 +131,9 @@ export function interpretState(body: unknown, now: Date): StateReadResult {
   return { status: 'ok', fetchedAt, cache: 'live', items, errors };
 }
 
-export async function readDeviceState(adapter: ReadAdapter, id: string, now: Date = new Date(), entityType?: string): Promise<StateReadResult> {
+export async function readDeviceState(adapter: ReadAdapter, id: string, now: Date = new Date(), entityType?: string, diagnostic?: (event: AlexaTransportDiagnostic) => void, options?: StateReadOptions): Promise<StateReadResult> {
   try {
-    return interpretState(await adapter.deviceState(id, entityType), now);
+    return interpretState(await adapter.deviceState(id, entityType, diagnostic, options), now);
   } catch {
     return { status: 'failed', fetchedAt: now.toISOString() };
   }

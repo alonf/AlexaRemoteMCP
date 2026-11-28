@@ -10,7 +10,7 @@ export type PermissionGroup = keyof typeof PERMISSION_GROUPS;
 export const GROUP_KINDS = ['room', 'level', 'house', 'aggregate'] as const;
 export type GroupKind = (typeof GROUP_KINDS)[number];
 // "off" is an operation like any other: it has no built-in exemption from approval.
-export const OPERATIONS = ['power_on', 'power_off', 'brightness', 'open', 'close', 'stop', 'step'] as const;
+export const OPERATIONS = ['power_on', 'power_off', 'brightness', 'open', 'close', 'stop', 'step', 'temperature', 'thermostat_mode', 'volume', 'mute'] as const;
 export type Operation = (typeof OPERATIONS)[number];
 export type OperationModes = Partial<Record<Operation, Mode>>;
 const OVERRIDE_MODES: readonly string[] = ['allow', 'approve', 'deny'];
@@ -21,6 +21,8 @@ export interface SpeakerFlags {
   urgent?: boolean;
   volume?: boolean;
   volumeMax?: number;
+  urgentBoost?: boolean;
+  urgentVolume?: number;
   features?: string[];
 }
 
@@ -29,6 +31,8 @@ export interface CatalogEntry {
   operations?: OperationModes;
   // Present only on Echo speaker entries, keyed by the Echo's serial number.
   speaker?: SpeakerFlags;
+  // Explicit per-Echo timer/reminder override; absent retains the legacy allowlist.
+  personalNotifications?: boolean;
   category: CatalogCategory;
   group?: PermissionGroup;
   groupKind?: GroupKind;
@@ -43,8 +47,8 @@ export const EMPTY_CATALOG: Catalog = new Map();
 
 const MAX_ENTRIES = 2000;
 const MAX_DESCRIPTION = 300;
-const KEYS = new Set(['category', 'group', 'groupKind', 'members', 'description', 'disabled', 'operations', 'speaker']);
-const SPEAKER_KEYS = new Set(['announce', 'urgent', 'volume', 'volumeMax', 'features']);
+const KEYS = new Set(['category', 'group', 'groupKind', 'members', 'description', 'disabled', 'operations', 'speaker', 'personalNotifications']);
+const SPEAKER_KEYS = new Set(['announce', 'urgent', 'volume', 'volumeMax', 'urgentBoost', 'urgentVolume', 'features']);
 const FEATURE = /^[a-z_]{1,32}$/;
 
 function parseSpeaker(where: string, raw: unknown): SpeakerFlags {
@@ -52,15 +56,15 @@ function parseSpeaker(where: string, raw: unknown): SpeakerFlags {
   const speaker: SpeakerFlags = {};
   for (const [key, value] of Object.entries(raw)) {
     if (!SPEAKER_KEYS.has(key)) throw new CatalogError(`catalog ${where}: unknown speaker field`);
-    if (key === 'volumeMax') {
-      if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 100) throw new CatalogError(`catalog ${where}: volumeMax must be 0 to 100`);
-      speaker.volumeMax = value;
+    if (key === 'volumeMax' || key === 'urgentVolume') {
+      if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 100 || (key === 'urgentVolume' && value % 10 !== 0)) throw new CatalogError(`catalog ${where}: ${key} must be ${key === 'urgentVolume' ? 'a multiple of 10 from 0 to 100' : '0 to 100'}`);
+      speaker[key] = value;
     } else if (key === 'features') {
       if (!Array.isArray(value) || value.some((f) => typeof f !== 'string' || !FEATURE.test(f))) throw new CatalogError(`catalog ${where}: features must be short names`);
       if (value.length > 0) speaker.features = [...value] as string[];
     } else {
       if (typeof value !== 'boolean') throw new CatalogError(`catalog ${where}: speaker flags must be true or false`);
-      if (value) speaker[key as 'announce' | 'urgent' | 'volume'] = true;
+      if (value) speaker[key as 'announce' | 'urgent' | 'volume' | 'urgentBoost'] = true;
     }
   }
   return speaker;
@@ -78,12 +82,16 @@ function parseEntry(id: string, raw: unknown): CatalogEntry {
   const where = `device ${id.slice(0, 40)}`;
   if (!isRecord(raw)) throw new CatalogError(`catalog ${where}: entry must be an object`);
   for (const key of Object.keys(raw)) if (!KEYS.has(key)) throw new CatalogError(`catalog ${where}: unknown field ${key.slice(0, 40)}`);
-  const { category, group, groupKind, members, description, disabled, operations, speaker } = raw;
+  const { category, group, groupKind, members, description, disabled, operations, speaker, personalNotifications } = raw;
   if (typeof category !== 'string' || !(CATALOG_CATEGORIES as readonly string[]).includes(category)) {
     throw new CatalogError(`catalog ${where}: unknown category`);
   }
   const entry: CatalogEntry = { category: category as CatalogCategory };
   if (speaker !== undefined) entry.speaker = parseSpeaker(where, speaker);
+  if (personalNotifications !== undefined) {
+    if (typeof personalNotifications !== 'boolean') throw new CatalogError(`catalog ${where}: personalNotifications must be true or false`);
+    entry.personalNotifications = personalNotifications;
+  }
   if (group !== undefined) {
     if (typeof group !== 'string' || !Object.hasOwn(PERMISSION_GROUPS, group)) throw new CatalogError(`catalog ${where}: unknown group`);
     entry.group = group as PermissionGroup;

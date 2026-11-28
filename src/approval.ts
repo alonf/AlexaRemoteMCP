@@ -8,11 +8,12 @@ export interface ApprovalBinding {
   targetId: string;
   // Digest of the exact action and parameters, so approval for one action cannot authorize another.
   request: string;
+  precondition?: string;
 }
 
 export type ApprovalVerdict =
   | { ok: true; nonce: string; issuedAt: number }
-  | { ok: false; reason: 'approval_invalid' | 'approval_expired'; nonce?: string };
+  | { ok: false; reason: 'approval_invalid' | 'approval_expired' | 'conflict'; nonce?: string };
 
 interface Payload extends ApprovalBinding {
   exp: number;
@@ -56,6 +57,7 @@ export class ApprovalSigner {
     if (payload.subject !== binding.subject || payload.targetId !== binding.targetId || payload.request !== binding.request) {
       return { ok: false, reason: 'approval_invalid', nonce: payload.nonce };
     }
+    if (payload.precondition !== binding.precondition) return { ok: false, reason: 'conflict', nonce: payload.nonce };
     if (now.getTime() > payload.exp) return { ok: false, reason: 'approval_expired', nonce: payload.nonce };
     return { ok: true, nonce: payload.nonce, issuedAt: typeof payload.iat === 'number' ? payload.iat : now.getTime() };
   }

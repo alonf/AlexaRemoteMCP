@@ -1,5 +1,7 @@
 import type { AlexaPort } from '../../src/ports.js';
 import type { WriteResponse } from '../../src/write-outcome.js';
+import { parseMediaVolume } from '../../src/media-volume.js';
+import type { PersonalWrite } from '../../src/personal-alexa-write.js';
 
 export interface FakeCall {
   method: string;
@@ -11,6 +13,7 @@ export interface FakeAlexaOptions {
   state?: Record<string, unknown>;
   write?: (call: FakeCall) => Promise<WriteResponse> | WriteResponse;
   echo?: unknown;
+  media?: Record<string, unknown>;
   lists?: unknown;
   listItems?: Record<string, unknown>;
   reminders?: unknown;
@@ -37,6 +40,8 @@ export class FakeAlexa implements AlexaPort {
   }
 
   async echoDevices() { this.record('echoDevices', []); return this.options.echo ?? { devices: [] }; }
+  async personalEchoDevices() { this.record('personalEchoDevices', []); return this.options.echo ?? { devices: [] }; }
+  async mediaVolume(device: string) { this.record('mediaVolume', [device]); return parseMediaVolume(this.options.media?.[device]); }
   async smartHomeDevices() { this.record('smartHomeDevices', []); return this.options.devices ?? {}; }
   async smartHomeGroups() { this.record('smartHomeGroups', []); return {}; }
   async routines(limit: number) { this.record('routines', [limit]); return []; }
@@ -51,8 +56,9 @@ export class FakeAlexa implements AlexaPort {
   setDnd(device: string, enabled: boolean) { return this.write('setDnd', [device, enabled]); }
   speak(serials: string[], mode: string, text: string) { return this.write('speak', [serials, mode, text]); }
   setVolume(serial: string, level: number) { return this.write('setVolume', [serial, level]); }
+  personalWrite(command: PersonalWrite) { return this.write('personalWrite', [command]); }
 
   get writes(): FakeCall[] {
-    return this.calls.filter((c) => ['controlDevice', 'runRoutine', 'setDnd', 'speak', 'setVolume'].includes(c.method));
+    return this.calls.filter((c) => ['controlDevice', 'runRoutine', 'setDnd', 'speak', 'setVolume', 'personalWrite'].includes(c.method));
   }
 }

@@ -85,7 +85,7 @@ function firstString(item: Record<string, unknown>, keys: string[]): string | un
 
 // Alexa types the bridge has a tool for (control or state reads). Anything else stays locked out until support is added.
 export const SUPPORTED_KINDS: ReadonlySet<string> = new Set([
-  'LIGHT', 'SWITCH', 'SMARTPLUG', 'EXTERIOR_BLIND', 'INTERIOR_BLIND', 'THERMOSTAT', 'AIR_CONDITIONER', 'HEATER', 'WATER_HEATER', 'FAN',
+  'LIGHT', 'SWITCH', 'SMARTPLUG', 'EXTERIOR_BLIND', 'INTERIOR_BLIND', 'THERMOSTAT', 'AIR_CONDITIONER', 'HEATER', 'WATER_HEATER', 'FAN', 'TV', 'ACTIVITY_TRIGGER', 'HUB',
   'CONTACT_SENSOR', 'MOTION_SENSOR', 'TEMPERATURE_SENSOR',
 ]);
 
@@ -104,6 +104,7 @@ export const isSupportedDevice = (item: unknown): boolean =>
 // Only these types have a write tool; the rest of the supported types are read-only (sensors).
 const WRITABLE_KINDS: ReadonlySet<string> = new Set([
   'LIGHT', 'SWITCH', 'SMARTPLUG', 'EXTERIOR_BLIND', 'INTERIOR_BLIND', 'THERMOSTAT', 'AIR_CONDITIONER', 'HEATER', 'WATER_HEATER', 'FAN',
+  'TV', 'ACTIVITY_TRIGGER', 'HUB',
 ]);
 
 export const isWritableDevice = (item: unknown): boolean =>

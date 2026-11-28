@@ -6,17 +6,19 @@ import { FakeAlexa } from './support/fake-alexa.js';
 
 test('pairs and presets parse, and unlisted categories are denied', () => {
   assert.deepEqual(parseActionPolicy('query=allow,light=allow,cover=approve,heater=approve'), {
-    query: 'allow', light: 'allow', cover: 'approve', heater: 'approve', ac: 'deny', outlet: 'deny', access: 'deny', other: 'deny',
+    query: 'allow', light: 'allow', cover: 'approve', heater: 'approve', ac: 'deny', outlet: 'deny', access: 'deny', other: 'deny', personal: 'deny',
   });
   assert.deepEqual(parseActionPolicy('lights-only'), LEGACY_MODES);
   assert.equal(parseActionPolicy('lights-allow-rest-approve').access, 'approve');
+  assert.equal(parseActionPolicy('lights-allow-rest-approve').personal, 'deny');
+  assert.equal(parseActionPolicy('personal=approve').personal, 'approve');
   assert.deepEqual(parseActionPolicy('read-only'), { ...LEGACY_MODES, light: 'deny' });
 });
 
 test('an invalid setting fails with the offending token and never falls back', () => {
   for (const [value, token] of [
     ['light=maybe', 'maybe'], ['lights=allow', 'lights'], ['nopreset', 'nopreset'], ['light=allow,light=deny', 'light'],
-    ['light', 'light'], ['query=approve', 'query'], ['light=allow=deny', 'light=allow=deny'],
+    ['light', 'light'], ['query=approve', 'query'], ['light=allow=deny', 'light=allow=deny'], ['personal=allow', 'personal'],
   ] as const) {
     assert.throws(() => parseActionPolicy(value), (error: Error) => error.message.includes(token), value);
   }
@@ -69,4 +71,9 @@ test('a cover opens and closes through its own ModeController instance and modes
 test('the legacy default refuses everything but lights', async () => {
   assert.equal((await run(mode(['LIGHT']), { allowedTargets: all })).allowed, true);
   assert.deepEqual(await run(mode(['EXTERIOR_BLIND']), { allowedTargets: all }), { allowed: false, reason: 'safety_class' });
+});
+
+test('power changes on recognized AC devices always require approval', async () => {
+  const result = await run(mode(['AIR_CONDITIONER']), { allowedTargets: all, modes: parseActionPolicy('ac=allow') });
+  assert.equal(result.allowed && result.mode, 'approve');
 });

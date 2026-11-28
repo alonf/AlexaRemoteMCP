@@ -1,7 +1,7 @@
 import { type ApprovalSigner, approvalInputRequest, digestOf, readApprovalResponse } from './approval.js';
 import type { OperationContext, SqliteJournal } from './sqlite-journal.js';
 
-export type ApprovalRefusal = 'approval_unsupported' | 'owner_declined' | 'approval_invalid' | 'approval_expired' | 'confirmation_too_soon';
+export type ApprovalRefusal = 'approval_unsupported' | 'owner_declined' | 'approval_invalid' | 'approval_expired' | 'confirmation_too_soon' | 'conflict';
 
 // A confirmation cannot come back faster than a person could answer a question.
 export const MIN_CONFIRMATION_DELAY_MS = 3000;
@@ -27,6 +27,7 @@ export interface GateDeps {
   now: () => Date;
   // Rings the owner's notifier; receives only the human summary, never ids or tokens.
   onApprovalRequested?: ((summary: string) => void) | undefined;
+  precondition?: string | undefined;
 }
 
 // Returns the nonce of a consumed approval, or the reply to send instead of acting. Shared by device writes and catalog edits.
@@ -44,7 +45,7 @@ export async function gateApproval(
   const { signer, journal } = deps;
   if (!signer) return { status: 'rejected', reason: 'approval_unsupported' };
   const at = deps.now();
-  const binding = { subject: context.principal, targetId, request: digestOf({ operation, parameters }) };
+  const binding = { subject: context.principal, targetId, request: digestOf({ operation, parameters }), ...(deps.precondition ? { precondition: deps.precondition } : {}) };
   const spoken = !approval.canElicit && allowSpoken;
 
   const ask = (): GateReply => {

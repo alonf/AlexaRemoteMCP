@@ -94,8 +94,8 @@ export class CatalogService {
     // Visibility is the owner's decision: an agent can neither see, edit nor toggle a disabled device.
     const current = this.store.get();
     const touched = [...Object.keys(change.set ?? {}), ...(change.remove ?? [])];
-    const flagged = Object.values(change.set ?? {}).some((entry) => isRecord(entry) && entry.disabled !== undefined);
-    if (flagged || touched.some((id) => current.get(id)?.disabled)) {
+    const flagged = Object.values(change.set ?? {}).some((entry) => isRecord(entry) && (entry.disabled !== undefined || entry.speaker !== undefined || entry.personalNotifications !== undefined));
+    if (flagged || touched.some((id) => current.get(id)?.disabled || current.get(id)?.speaker !== undefined || current.get(id)?.personalNotifications !== undefined)) {
       return { status: 'rejected', reason: 'invalid_change', detail: 'not editable through MCP' };
     }
     const built = this.build(change);

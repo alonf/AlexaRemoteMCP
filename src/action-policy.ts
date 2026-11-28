@@ -1,12 +1,13 @@
 export const CATEGORIES = ['query', 'light', 'cover', 'heater', 'ac', 'outlet', 'access', 'other'] as const;
 export type Category = (typeof CATEGORIES)[number];
+type PolicyCategory = Category | 'personal';
 export const MODES = ['allow', 'approve', 'deny'] as const;
 export type Mode = (typeof MODES)[number];
-export type ActionModes = Readonly<Record<Category, Mode>>;
+export type ActionModes = Readonly<Record<PolicyCategory, Mode>>;
 
 export class ActionPolicyError extends Error {}
 
-const DENY_ALL: ActionModes = { query: 'deny', light: 'deny', cover: 'deny', heater: 'deny', ac: 'deny', outlet: 'deny', access: 'deny', other: 'deny' };
+const DENY_ALL: ActionModes = { query: 'deny', light: 'deny', cover: 'deny', heater: 'deny', ac: 'deny', outlet: 'deny', access: 'deny', other: 'deny', personal: 'deny' };
 
 // Milestone B behaviour: reads and lights only. Used when ACTION_POLICY is unset.
 export const LEGACY_MODES: ActionModes = { ...DENY_ALL, query: 'allow', light: 'allow' };
@@ -20,7 +21,7 @@ const PRESETS: Readonly<Record<string, Partial<ActionModes>>> = {
   },
 };
 
-const isCategory = (value: string): value is Category => (CATEGORIES as readonly string[]).includes(value);
+const isCategory = (value: string): value is PolicyCategory => value === 'personal' || (CATEGORIES as readonly string[]).includes(value);
 const isMode = (value: string): value is Mode => (MODES as readonly string[]).includes(value);
 
 // Strict on purpose: an unknown token must stop startup rather than quietly widen or narrow access.
@@ -30,7 +31,7 @@ export function parseActionPolicy(value: string): ActionModes {
   const preset = PRESETS[text];
   if (preset) return { ...DENY_ALL, ...preset };
   if (!text.includes('=')) throw new ActionPolicyError(`ACTION_POLICY has unknown preset: ${text}`);
-  const modes: Record<Category, Mode> = { ...DENY_ALL };
+  const modes: Record<PolicyCategory, Mode> = { ...DENY_ALL };
   const seen = new Set<string>();
   for (const pair of text.split(',').map((item) => item.trim())) {
     const [category, mode, ...rest] = pair.split('=').map((item) => item.trim());
@@ -39,6 +40,7 @@ export function parseActionPolicy(value: string): ActionModes {
     if (!isMode(mode)) throw new ActionPolicyError(`ACTION_POLICY has unknown mode: ${mode}`);
     if (seen.has(category)) throw new ActionPolicyError(`ACTION_POLICY repeats category: ${category}`);
     if (category === 'query' && mode === 'approve') throw new ActionPolicyError('ACTION_POLICY query cannot be approve; use allow or deny');
+    if (category === 'personal' && mode === 'allow') throw new ActionPolicyError('ACTION_POLICY personal cannot be allow; use approve or deny');
     seen.add(category);
     modes[category] = mode;
   }

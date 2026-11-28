@@ -42,6 +42,20 @@ test('a catalog parses strictly and names the offending device and field', () =>
   }
 });
 
+test('urgent boost settings default off and round-trip only valid Alexa-scale targets', () => {
+  const catalog = parseCatalog(doc({
+    legacy: { category: 'other', speaker: { announce: true, urgent: true, volume: true, volumeMax: 65 } },
+    enabled: { category: 'other', speaker: { urgentBoost: true, urgentVolume: 70, volumeMax: 65 } },
+  }));
+  assert.equal(catalog.get('legacy')?.speaker?.urgentBoost, undefined);
+  assert.deepEqual(catalog.get('enabled')?.speaker, { urgentBoost: true, urgentVolume: 70, volumeMax: 65 });
+  const reloaded = parseCatalog(JSON.stringify({ version: 1, devices: Object.fromEntries(catalog) }));
+  assert.deepEqual(reloaded.get('enabled')?.speaker, catalog.get('enabled')?.speaker);
+  for (const speaker of [{ urgentBoost: 'yes' }, { urgentVolume: -10 }, { urgentVolume: 101 }, { urgentVolume: 75 }, { urgentVolume: '70' }]) {
+    assert.throws(() => parseCatalog(doc({ a: { category: 'other', speaker } })), CatalogError);
+  }
+});
+
 test('a missing file is an empty catalog and a corrupt one is an error; saves keep a backup', () => {
   const dir = mkdtempSync(join(tmpdir(), 'catalog-'));
   const path = join(dir, 'device-catalog.json');
@@ -186,5 +200,23 @@ test('an invalid or oversized edit is refused before any approval is requested',
     const many = Object.fromEntries(Array.from({ length: 21 }, (_, i) => [`d${i}`, { category: 'light' }]));
     assert.equal((await s.call('update_device_catalog', { set: many })).body?.reason, 'too_many_changes');
     assert.equal((await s.call('update_device_catalog', {})).body?.reason, 'no_change');
+  } finally { await s.stop(); }
+});
+
+test('MCP catalog edits cannot add, replace or remove owner-only Echo settings', async () => {
+  const s = await start({ echo: { category: 'other', speaker: { announce: true, urgentBoost: true, urgentVolume: 70 } }, notifications: { category: 'other', personalNotifications: false } });
+  try {
+    for (const change of [
+      { set: { newEcho: { category: 'other', speaker: { urgentBoost: true } } } },
+      { set: { newEcho: { category: 'other', personalNotifications: true } } },
+      { set: { echo: { category: 'other' } } },
+      { remove: ['echo'] },
+      { set: { notifications: { category: 'other' } } },
+      { remove: ['notifications'] },
+    ]) {
+      const reply = await s.call('update_device_catalog', change);
+      assert.equal(reply.body?.reason, 'invalid_change');
+    }
+    assert.equal(s.catalog.get().get('echo')?.speaker?.urgentBoost, true);
   } finally { await s.stop(); }
 });

@@ -9,8 +9,10 @@ import { MutationService } from '../../src/mutation-service.js';
 import { OidcStore } from '../../src/oidc-store.js';
 import { SqliteJournal } from '../../src/sqlite-journal.js';
 import { FakeAlexa } from './fake-alexa.js';
+import type { PersonalService } from '../../src/personal-service.js';
 
 export const APPROVED_REDIRECT = 'https://client.example/callback';
+const ADMIN_REDIRECT = 'https://admin.example/callback';
 export const OWNER = 'owner-object-id';
 
 // Sign-in stub: the "identity provider" is a link back to our own callback naming the account.
@@ -25,6 +27,8 @@ export async function startAuthServer(opts: {
   adapter?: FakeAlexa;
   allowedTargets?: string[];
   adminCatalog?: CatalogService;
+  personal?: (adapter: FakeAlexa, journal: SqliteJournal) => PersonalService;
+  grantKey?: Buffer;
 } = {}) {
   const store = new OidcStore(':memory:');
   const adapter = opts.adapter ?? new FakeAlexa();
@@ -37,19 +41,17 @@ export async function startAuthServer(opts: {
   let who = OWNER;
   const holder: { issuer?: Issuer } = {};
   let base = '';
-  const admin = opts.adminCatalog
-    ? createAdminHandler({
-      baseUrl: 'http://placeholder.invalid',
-      authenticate: (request) => holder.issuer?.authenticateAdmin(request) ?? Promise.resolve(undefined),
-      catalog: opts.adminCatalog,
-      adapter,
-      sessionHealth: () => 'usable',
-    })
-    : undefined;
+  let admin: ReturnType<typeof createAdminHandler> | undefined;
+  const personal = opts.personal?.(adapter, journal);
+  const grants = opts.grantKey ? journal.standingGrants(opts.grantKey) : undefined;
   const server = createHttpServer({
     adapter,
     sessionHealth: () => 'usable',
-    authenticate: (request) => holder.issuer?.authenticate(request) ?? Promise.resolve(undefined),
+    authenticate: async (request) => {
+      const auth = await holder.issuer?.authenticate(request);
+      if (auth && auth.extra?.principal === OWNER && !auth.scopes.includes('admin')) grants?.observeConnection(OWNER, auth.clientId);
+      return auth;
+    },
     allowedOrigins: [],
     resourceMetadataUrl: 'placeholder',
     fallback: async (request, response) => {
@@ -57,15 +59,31 @@ export async function startAuthServer(opts: {
       await holder.issuer?.handle(request, response);
     },
     ...(mutations ? { mutations } : {}),
+    ...(personal ? { personal } : {}),
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  if (opts.adminCatalog) {
+    admin = createAdminHandler({
+      baseUrl: base,
+      authenticate: (request) => holder.issuer?.authenticateAdmin(request) ?? Promise.resolve(undefined),
+      catalog: opts.adminCatalog,
+      adapter,
+      sessionHealth: () => 'usable',
+      volumeRecovery: journal.volumeRecovery,
+      ...(personal ? { personal } : {}),
+      ...(grants ? { grants, ownerAccountId: OWNER, grantConnections: async (owner: string) => {
+        const connections = await Promise.all(grants.connections(owner).map((id) => holder.issuer?.clientInfo(id)));
+        return connections.filter((connection) => connection !== undefined);
+      } } : {}),
+    });
+  }
   const resource = opts.resource ?? `${base}/mcp`;
   const issuer = createIssuer({
     baseUrl: base,
     resource,
     approvedRedirectUris: [APPROVED_REDIRECT],
-    ...(opts.adminCatalog ? { adminRedirectUri: APPROVED_REDIRECT } : {}),
+    ...(opts.adminCatalog ? { adminRedirectUri: ADMIN_REDIRECT } : {}),
     ownerAccountId: OWNER,
     store,
     signingKey: signingKey as never,
@@ -74,7 +92,7 @@ export async function startAuthServer(opts: {
   });
   holder.issuer = issuer;
   return {
-    base, resource, issuer, store, adapter, journal,
+    base, resource, issuer, store, adapter, journal, grants, adminRedirect: opts.adminCatalog ? ADMIN_REDIRECT : undefined,
     signInAs: (account: string) => { who = account; },
     stop: () => new Promise<void>((resolve) => { server.close(() => { store.close(); journal.close(); resolve(); }); }),
   };
@@ -125,7 +143,7 @@ export async function authorize(s: AuthServer, params: Record<string, string>, a
     const location = response.headers.get('location');
     if (response.status >= 300 && response.status < 400 && location) {
       const target = new URL(location, s.base);
-      if (target.toString().startsWith(APPROVED_REDIRECT)) return target;
+      if (target.toString().startsWith(APPROVED_REDIRECT) || target.toString().startsWith(ADMIN_REDIRECT)) return target;
       next = target.toString();
       continue;
     }
@@ -151,11 +169,12 @@ export async function authorize(s: AuthServer, params: Record<string, string>, a
 }
 
 export async function fullFlow(s: AuthServer, scope = 'read', extra: Record<string, string> = {}, approve: boolean | string[] = true) {
-  const client = await registerClient(s);
+  const redirectUri = scope === 'admin' && s.adminRedirect ? s.adminRedirect : APPROVED_REDIRECT;
+  const client = await registerClient(s, [redirectUri]);
   const { verifier, challenge } = pkce();
   const final = await authorize(s, {
     client_id: client.body.client_id ?? '',
-    redirect_uri: APPROVED_REDIRECT,
+    redirect_uri: redirectUri,
     response_type: 'code',
     scope,
     state: 'st',
@@ -164,7 +183,7 @@ export async function fullFlow(s: AuthServer, scope = 'read', extra: Record<stri
     resource: s.resource,
     ...extra,
   }, approve);
-  return { clientId: client.body.client_id ?? '', verifier, final, code: final.searchParams.get('code') };
+  return { clientId: client.body.client_id ?? '', verifier, final, code: final.searchParams.get('code'), redirectUri };
 }
 
 export async function tokenRequest(s: AuthServer, form: Record<string, string>) {
@@ -176,11 +195,11 @@ export async function tokenRequest(s: AuthServer, form: Record<string, string>) 
   return { status: response.status, body: (await response.json()) as Record<string, string> };
 }
 
-export async function exchange(s: AuthServer, flow: { clientId: string; verifier: string; code: string | null }) {
+export async function exchange(s: AuthServer, flow: { clientId: string; verifier: string; code: string | null; redirectUri?: string }) {
   return tokenRequest(s, {
     grant_type: 'authorization_code',
     code: flow.code ?? '',
-    redirect_uri: APPROVED_REDIRECT,
+    redirect_uri: flow.redirectUri ?? APPROVED_REDIRECT,
     client_id: flow.clientId,
     code_verifier: flow.verifier,
     resource: s.resource,

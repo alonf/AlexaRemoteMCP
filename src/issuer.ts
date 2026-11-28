@@ -39,6 +39,7 @@ export interface Issuer {
   authenticate: (request: IncomingMessage) => Promise<AuthInfo | undefined>;
   // Like authenticate, but only for the admin page's own client holding the admin scope.
   authenticateAdmin: (request: IncomingMessage) => Promise<AuthInfo | undefined>;
+  clientInfo: (clientId: string) => Promise<{ id: string; name: string } | undefined>;
   protectedResourceMetadata: () => Record<string, unknown>;
 }
 
@@ -303,5 +304,11 @@ export function createIssuer(options: IssuerOptions): Issuer {
     return ok ? auth : undefined;
   }
 
-  return { provider, handle, authenticate, authenticateAdmin, protectedResourceMetadata };
+  async function clientInfo(clientId: string) {
+    const client = await provider.Client.find(clientId);
+    return client ? { id: clientId, name: [...(client.clientName ?? 'MCP connection')]
+      .filter((char) => char.charCodeAt(0) >= 32 && char.charCodeAt(0) !== 127).join('').slice(0, 100) } : undefined;
+  }
+
+  return { provider, handle, authenticate, authenticateAdmin, clientInfo, protectedResourceMetadata };
 }

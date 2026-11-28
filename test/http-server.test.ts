@@ -6,11 +6,13 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import './support/no-network.js';
 import { createHttpServer } from '../src/http-server.js';
 import type { SessionHealth } from '../src/session-manager.js';
+import { SpeechService } from '../src/speech-service.js';
+import { SqliteJournal } from '../src/sqlite-journal.js';
 import { FakeAlexa } from './support/fake-alexa.js';
 
 const NOW = new Date('2026-01-01T00:10:00Z');
 
-async function start(opts: { health?: SessionHealth; adapter?: FakeAlexa; maxBodyBytes?: number } = {}) {
+async function start(opts: { health?: SessionHealth; adapter?: FakeAlexa; maxBodyBytes?: number; speech?: SpeechService } = {}) {
   const adapter = opts.adapter ?? new FakeAlexa();
   const server = createHttpServer({
     adapter,
@@ -18,12 +20,14 @@ async function start(opts: { health?: SessionHealth; adapter?: FakeAlexa; maxBod
     authenticate: async (request) => {
       const header = request.headers.authorization;
       if (header === 'Bearer read') return { token: 't', clientId: 'c', scopes: ['read'] };
+      if (header === 'Bearer mutate') return { token: 't', clientId: 'c', scopes: ['mutate'], extra: { principal: 'owner' } };
       if (header === 'Bearer none') return { token: 't', clientId: 'c', scopes: [] };
       return undefined;
     },
     allowedOrigins: ['https://allowed.example'],
     resourceMetadataUrl: 'https://mcp.example/.well-known/oauth-protected-resource',
     ...(opts.maxBodyBytes ? { maxBodyBytes: opts.maxBodyBytes } : {}),
+    ...(opts.speech ? { speech: opts.speech } : {}),
     now: () => NOW,
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -52,6 +56,38 @@ test('authorized client lists only the slice tools with schemas', async () => {
     assert.ok(tools.tools.every((t) => t.inputSchema));
     await c.close();
   } finally { await s.stop(); }
+});
+
+test('set_volume accepts Alexa levels without reinterpreting legacy levels', async () => {
+  const device = 'Test Echo';
+  const adapter = new FakeAlexa({
+    echo: { devices: [{ accountName: device, serialNumber: 'test-serial', online: true }] },
+    write: () => ({ status: 'response_received', body: '' }),
+  });
+  const journal = new SqliteJournal(':memory:');
+  const speech = new SpeechService(adapter, journal, { policy: 'allow', targets: [device], volumeMax: 65 }, undefined);
+  const s = await start({ adapter, speech });
+  const c = await client(s.url, 'mutate');
+  try {
+    for (const [args, expected] of [[{ levelAlexa: 7 }, 65], [{ levelAlexa: 6 }, 60], [{ level: 7 }, 7], [{ levelAlexa: 0 }, 0]] as const) {
+      const { body } = await call(c, 'set_volume', { device, ...args });
+      assert.equal(body.status, 'accepted');
+      assert.equal(body.levelAlexa, expected / 10);
+      assert.equal(body.level, expected);
+    }
+
+    for (const args of [{}, { levelAlexa: 7, level: 70 }]) {
+      const result = await call(c, 'set_volume', { device, ...args });
+      assert.equal(result.isError, true);
+      assert.equal(result.body.reason, 'specify_one_volume_level');
+    }
+    const invalid = await c.callTool({ name: 'set_volume', arguments: { device, levelAlexa: 11 } });
+    assert.equal(invalid.isError, true);
+    assert.deepEqual(adapter.writes.map((w) => w.args), [['test-serial', 65], ['test-serial', 60], ['test-serial', 7], ['test-serial', 0]]);
+  } finally {
+    await c.close();
+    await s.stop();
+  }
 });
 
 test('unauthenticated request gets a challenge and runs nothing', async () => {

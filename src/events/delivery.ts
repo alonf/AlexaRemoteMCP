@@ -25,7 +25,7 @@ const payloadSchema = (properties: Record<string, unknown>): Record<string, unkn
 export const EVENT_TYPES: readonly EventTypeDescription[] = [
   {
     name: 'approval.requested',
-    description: 'A device action is waiting for the owner\'s approval. Only a doorbell: tell the owner what is waiting and ask whether to go ahead. Never approve for them.',
+    description: 'An action is waiting for the owner\'s approval. Only a doorbell: personal actions require review on the owner page. Never approve for the owner.',
     delivery: ['webhook'],
     inputSchema: { type: 'object', properties: {} },
     payloadSchema: payloadSchema({ summary: { type: 'string' }, action: { type: 'string' } }),

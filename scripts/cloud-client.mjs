@@ -82,4 +82,4 @@ const client = await connect();
 const result = await client.callTool({ name: tool, arguments: rawArgs ? JSON.parse(rawArgs) : {} });
 console.log(JSON.stringify(result, null, 2));
 await client.close();
-process.exit(result.isError ? 1 : 0);
+process.exitCode = result.isError ? 1 : 0;

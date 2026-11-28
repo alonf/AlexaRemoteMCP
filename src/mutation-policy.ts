@@ -3,7 +3,7 @@ import { type CatalogEntry, type CatalogStore, type Operation, PERMISSION_GROUPS
 import { deviceList, isSupportedDevice, isWritableDevice } from './inventory.js';
 import type { AlexaPort } from './ports.js';
 
-export type MutationAction = 'power' | 'brightness' | 'position';
+export type MutationAction = 'power' | 'brightness' | 'position' | 'temperature' | 'thermostat_mode' | 'volume_set' | 'volume_step' | 'mute';
 export type PositionDirection = 'open' | 'close' | 'stop_up' | 'stop_down' | 'step_up' | 'step_down';
 
 // A stop is a step in the direction of travel: the skill's own Position.Stop is a step down, which would reverse a rising shutter.
@@ -16,10 +16,16 @@ const POSITION_MODE: Record<PositionDirection, string> = {
   step_down: 'Position.StepDown',
 };
 
-const REQUIRED_CAPABILITY: Record<MutationAction, string> = {
-  power: 'Alexa.PowerController',
-  brightness: 'Alexa.BrightnessController',
-  position: 'Alexa.ModeController',
+// Any one of the listed interfaces is enough. Absolute volume needs Speaker; StepSpeaker devices only take relative steps.
+const REQUIRED_CAPABILITY: Record<MutationAction, readonly string[]> = {
+  power: ['Alexa.PowerController'],
+  brightness: ['Alexa.BrightnessController'],
+  position: ['Alexa.ModeController'],
+  temperature: ['Alexa.ThermostatController'],
+  thermostat_mode: ['Alexa.ThermostatController'],
+  volume_set: ['Alexa.Speaker'],
+  volume_step: ['Alexa.StepSpeaker'],
+  mute: ['Alexa.Speaker', 'Alexa.StepSpeaker'],
 };
 
 export type PolicyRefusal =
@@ -29,7 +35,9 @@ export type PolicyRefusal =
   | 'safety_class'
   | 'unknown_class'
   | 'category_denied'
-  | 'unsupported_capability';
+  | 'unsupported_capability'
+  | 'invalid_thermostat_request'
+  | 'thermostat_state_unavailable';
 
 export type PolicyDecision =
   | {
@@ -38,6 +46,8 @@ export type PolicyDecision =
     mode: 'allow' | 'approve';
     category: Exclude<Category, 'query'>;
     label: string;
+    stateId?: string;
+    thermostatCapability?: Record<string, unknown>;
     // Set when the device needs action-specific parameters (position); otherwise the caller's defaults apply.
     parameters?: unknown;
   }
@@ -115,12 +125,16 @@ export function judgeDevice(
 ): { allowed: false; reason: PolicyRefusal } | { allowed: true; mode: 'allow' | 'approve'; category: Exclude<Category, 'query'> } {
   const guessed = categorize(classTokens(device));
   if (guessed === 'blocked') return { allowed: false, reason: 'safety_class' };
-  const category = entry?.category ?? guessed;
+  const thermostat = action === 'temperature' || action === 'thermostat_mode';
+  if (thermostat && guessed !== 'ac') return { allowed: false, reason: 'unsupported_capability' };
+  const category = thermostat ? 'ac' : entry?.category ?? guessed;
   const override = operation ? entry?.operations?.[operation] : undefined;
-  const mode = override ?? (entry?.group ? PERMISSION_GROUPS[entry.group] : modes[category]);
+  const mode = thermostat
+    ? override ?? (entry?.group === 'read-only' ? 'deny' : modes.ac)
+    : override ?? (entry?.group ? PERMISSION_GROUPS[entry.group] : modes[category]);
   if (mode === 'deny') return { allowed: false, reason: category === 'light' || entry?.group || override ? 'category_denied' : REFUSAL_FOR_DENIED[category] };
-  if (!capabilityNames(device).includes(REQUIRED_CAPABILITY[action])) return { allowed: false, reason: 'unsupported_capability' };
-  return { allowed: true, mode, category };
+  if (!REQUIRED_CAPABILITY[action].some((name) => capabilityNames(device).includes(name))) return { allowed: false, reason: 'unsupported_capability' };
+  return { allowed: true, mode: guessed === 'ac' ? 'approve' : mode, category };
 }
 
 // Reads the inventory (no write) and decides whether this target and action may be dispatched.
@@ -155,6 +169,14 @@ export async function evaluateMutationPolicy(
   if (action === 'position' && parameters === undefined) return { allowed: false, reason: 'unsupported_capability' };
   // The write and state APIs only accept the legacy appliance ID, whichever ID the client used.
   const legacyId = legacyOf(device).applianceId ?? device.applianceId;
+  if (action === 'temperature' || action === 'thermostat_mode') {
+    const entityId = legacyOf(device).entityId ?? device.entityId;
+    const controllers = capabilities(device).filter((c) => c.interfaceName === 'Alexa.ThermostatController');
+    if (typeof entityId !== 'string' || entityId === '' || typeof legacyId !== 'string' || legacyId === '' || controllers.length !== 1) {
+      return { allowed: false, reason: 'unsupported_capability' };
+    }
+    return { allowed: true, controlId: entityId, stateId: legacyId, mode: 'approve', category: judged.category, label: labelOf(device, targetId), thermostatCapability: controllers[0]! };
+  }
   return {
     allowed: true,
     controlId: typeof legacyId === 'string' && legacyId !== '' ? legacyId : targetId,

@@ -7,6 +7,7 @@ import './support/no-network.js';
 import { createHttpServer } from '../src/http-server.js';
 import { MutationService } from '../src/mutation-service.js';
 import { SqliteJournal } from '../src/sqlite-journal.js';
+import type { AlexaPort, AlexaTransportDiagnostic } from '../src/ports.js';
 import { FakeAlexa, type FakeAlexaOptions } from './support/fake-alexa.js';
 
 const LIGHT = 'light-1';
@@ -79,6 +80,24 @@ test('accepted without a matching state read stays accepted, never verified', as
   } finally { await s.stop(); }
 });
 
+test('a throttled verification leaves the write accepted without retrying the device command', async () => {
+  const fake = new FakeAlexa({ devices });
+  const adapter: AlexaPort = fake;
+  let verificationReads = 0;
+  adapter.deviceState = async (_id, _entityType, _diagnostic, options) => {
+    verificationReads++;
+    assert.equal(options?.skipThrottleRetry, true);
+    throw new Error('throttled');
+  };
+  const journal = new SqliteJournal(':memory:');
+  const mutations = new MutationService(adapter, journal, { allowedTargets: new Set([LIGHT]) });
+  const result = await mutations.execute({ principal: 'owner', client: 'test' }, LIGHT, { kind: 'power', on: true });
+  assert.equal(result.status, 'accepted');
+  assert.equal(result.verification, undefined);
+  assert.equal(fake.writes.length, 1);
+  assert.equal(verificationReads, 1);
+});
+
 test('brightness is range-checked and verified', async () => {
   const s = await start({ state: { [LIGHT]: stateOf([['Alexa.BrightnessController', 'brightness', 40]]) } });
   try {
@@ -100,6 +119,26 @@ test('a read-only token cannot mutate and nothing is dispatched', async () => {
     assert.equal(body.reason, 'missing_scope');
     assert.equal(s.adapter.calls.length, 0);
     await c.close();
+  } finally { await s.stop(); }
+});
+
+test('thermostat tools require the mutate scope and validate setpoint shapes', async () => {
+  const s = await start();
+  try {
+    const read = await client(s.url, 'read');
+    for (const [name, args] of [
+      ['thermostat_set_temperature', { id: LIGHT, scale: 'CELSIUS', temperature: 22 }],
+      ['thermostat_set_mode', { id: LIGHT, mode: 'COOL' }],
+    ] as const) {
+      const result = await call(read, name, args);
+      assert.equal(result.body.reason, 'missing_scope');
+    }
+    await read.close();
+    const mutate = await client(s.url);
+    const result = await call(mutate, 'thermostat_set_temperature', { id: LIGHT, scale: 'CELSIUS', lower: 18 });
+    assert.equal(result.body.reason, 'invalid_arguments');
+    assert.equal(s.adapter.calls.length, 0);
+    await mutate.close();
   } finally { await s.stop(); }
 });
 
@@ -204,6 +243,48 @@ test('a 429 from Amazon is retried and then succeeds, and persistent 429 is repo
     assert.equal(blocked.adapter.writes.length, 3);
     await c2.close();
   } finally { await flaky.stop(); await blocked.stop(); }
+});
+
+test('mutation diagnostics capture retries and verification without leaking request content', async (t) => {
+  const lines: string[] = [];
+  t.mock.method(console, 'log', (...args: unknown[]) => { lines.push(args.join(' ')); });
+  const adapter: AlexaPort = new FakeAlexa({
+    devices,
+    state: { [LIGHT]: stateOf([['Alexa.PowerController', 'powerState', 'ON']]) },
+  });
+  const write = adapter.controlDevice.bind(adapter);
+  const read = adapter.deviceState.bind(adapter);
+  let attempts = 0;
+  adapter.controlDevice = async (id, parameters, diagnostic) => {
+    diagnostic?.({ kind: 'response', status: ++attempts === 1 ? 429 : 200, elapsedMs: 1, private: 'secret' } as AlexaTransportDiagnostic);
+    return attempts === 1 ? { status: 'rate_limited' } : write(id, parameters);
+  };
+  adapter.deviceState = async (id, entityType, diagnostic) => {
+    diagnostic?.({ kind: 'retry', reason: 'throttled', delayMs: 30000 });
+    diagnostic?.({ kind: 'response', status: 200, elapsedMs: 2 });
+    return read(id, entityType);
+  };
+  const journal = new SqliteJournal(':memory:');
+  const mutations = new MutationService(adapter, journal, { allowedTargets: new Set([LIGHT]) }, () => new Date(), [0], async () => undefined);
+  const result = await mutations.execute({ principal: 'private-owner', client: 'private-client' }, LIGHT, { kind: 'power', on: true });
+  assert.equal(result.status, 'verified');
+  const line = lines.find((entry) => entry.startsWith('mutation-diagnostic '));
+  assert.ok(line);
+  const diagnostic = JSON.parse(line.slice('mutation-diagnostic '.length)) as {
+    policyMs: number; journalMs: number; queueMs: number; totalMs: number;
+    attempts: Array<{ result: string; transport: AlexaTransportDiagnostic[]; retry?: { plannedMs: number } }>;
+    verification: { result: string; transport: AlexaTransportDiagnostic[] };
+  };
+  assert.equal(diagnostic.attempts.length, 2);
+  assert.equal(diagnostic.attempts[0]?.result, 'rate_limited');
+  assert.equal(diagnostic.attempts[0]?.retry?.plannedMs, 0);
+  assert.equal(diagnostic.attempts[1]?.result, 'response_received');
+  assert.equal(diagnostic.verification.result, 'ok');
+  assert.deepEqual(diagnostic.verification.transport.map((event) => event.kind), ['retry', 'response']);
+  for (const duration of [diagnostic.policyMs, diagnostic.journalMs, diagnostic.queueMs, diagnostic.totalMs]) {
+    assert.ok(duration >= 0);
+  }
+  assert.doesNotMatch(line, /light-1|private|secret|turnOn/i);
 });
 
 test('consecutive writes reuse the cached inventory for the policy check', async () => {

@@ -71,6 +71,269 @@ async function api(method, path, body) {
   return { ok: response.ok, status: response.status, body: await response.json().catch(() => ({})) };
 }
 
+async function loadPersonalReviews() {
+  const result = await api('GET', '/admin/api/personal-reviews');
+  const area = $('personal-reviews');
+  area.textContent = '';
+  if (result.status === 404) { area.textContent = 'Personal writes are disabled.'; return; }
+  if (!result.ok) { area.textContent = 'Reviews are unavailable.'; return; }
+  if (!result.body.reviews.length) { area.textContent = 'No personal requests are waiting.'; return; }
+  for (const review of result.body.reviews) {
+    const row = document.createElement('div');
+    const description = document.createElement('p');
+    description.textContent = review.summary + ' (expires ' + new Date(review.expiresAt).toLocaleString() + ')';
+    row.append(description);
+    for (const approved of [true, false]) {
+      const button = document.createElement('button');
+      button.textContent = approved ? 'Approve' : 'Decline';
+      button.onclick = async () => {
+        button.disabled = true;
+        try {
+          const decision = await api('POST', '/admin/api/personal-reviews/decision', JSON.stringify({ id: review.id, approved }));
+          if (!decision.ok) setStatus('Decision not recorded; the request may have expired.', true);
+          else setStatus('Decision recorded. The requesting client can retry the exact request.');
+          await loadPersonalReviews();
+        } catch (error) { fail(error); }
+      };
+      row.append(button);
+    }
+    area.append(row);
+  }
+}
+
+let selectedGrantClient = '';
+async function loadGrants() {
+  const area = $('personal-grants');
+  const [scopeReply, activeReply] = await Promise.all([
+    api('GET', '/admin/api/personal-grants/scope'), api('GET', '/admin/api/personal-grants'),
+  ]);
+  area.textContent = '';
+  if (scopeReply.status === 404) { area.textContent = 'Standing grants are unavailable.'; return; }
+  if (!scopeReply.ok || !activeReply.ok) { area.textContent = 'Standing grants could not be loaded. No permission changed.'; return; }
+  const scope = scopeReply.body;
+  const active = activeReply.body.grants;
+  const notice = document.createElement('p');
+  notice.textContent = scope.notice;
+  area.append(notice);
+  const connection = document.createElement('select');
+  connection.id = 'grant-connection';
+  for (const client of scope.connections) {
+    const option = document.createElement('option');
+    option.value = client.id;
+    option.textContent = client.name + ' (' + client.id + ')';
+    connection.append(option);
+  }
+  if (!scope.connections.some((client) => client.id === selectedGrantClient)) selectedGrantClient = scope.connections[0]?.id || '';
+  connection.value = selectedGrantClient;
+  connection.onchange = () => { selectedGrantClient = connection.value; return loadGrants().catch(fail); };
+  area.append(connection);
+  if (!selectedGrantClient) {
+    const message = document.createElement('p');
+    message.textContent = 'No authenticated MCP connection has been observed yet. Connect the intended client first; names alone cannot authorize it.';
+    area.append(message);
+  }
+
+  const addGrantForm = ({ policy, title: formTitle, key, current, recurrence }) => {
+    const section = document.createElement('fieldset');
+    const heading = document.createElement('legend');
+    heading.textContent = formTitle;
+    section.append(heading);
+    const mode = document.createElement('select');
+    mode.id = 'grant-' + policy + '-mode';
+    for (const [value, text] of [['ask', 'Ask every time'], ['selected', 'Selected targets'], ['all', 'All eligible targets (snapshot)']]) {
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = text;
+      option.disabled = value === 'all' && (key === 'echoes'
+        ? !scope.complete.reminders || !scope.complete.timers
+        : !scope.complete.lists);
+      mode.append(option);
+    }
+    mode.value = current?.mode || 'ask';
+    section.append(mode);
+    const review = document.createElement('div');
+    const boxes = scope[key].map((target, index) => {
+      const label = document.createElement('label');
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      box.id = 'grant-' + policy + '-target-' + index;
+      box.value = target.id;
+      box.checked = !!current?.targets.includes(target.id);
+      box.disabled = mode.value !== 'selected';
+      box.onchange = () => { review.textContent = ''; };
+      const text = document.createElement('span');
+      text.textContent = target.name + ' (' + target.id + ') ';
+      label.append(box, text);
+      section.append(label);
+      return box;
+    });
+    let recurring;
+    if (recurrence) {
+      recurring = document.createElement('input');
+      recurring.type = 'checkbox';
+      recurring.id = 'grant-recurring';
+      recurring.checked = current?.recurring === true;
+      recurring.disabled = mode.value === 'ask';
+      recurring.onchange = () => { review.textContent = ''; };
+      const label = document.createElement('label');
+      const text = document.createElement('span');
+      text.textContent = ' Explicitly permit native repeating reminders when supported (experimental)';
+      label.append(recurring, text);
+      section.append(label);
+    }
+    mode.onchange = () => {
+      review.textContent = '';
+      for (const box of boxes) box.disabled = mode.value !== 'selected';
+      if (recurring) recurring.disabled = mode.value === 'ask';
+    };
+    const preview = document.createElement('button');
+    preview.id = 'grant-' + policy + '-review';
+    preview.textContent = 'Review scope';
+    preview.disabled = !selectedGrantClient;
+    preview.onclick = async () => {
+      review.textContent = '';
+      try {
+        const input = { client: selectedGrantClient, policy, mode: mode.value,
+          ...(mode.value === 'selected' ? { targets: boxes.filter((box) => box.checked).map((box) => box.value) } : {}),
+          ...(recurring && mode.value !== 'ask' ? { recurring: recurring.checked } : {}) };
+        const result = await api('POST', '/admin/api/personal-grants/preview', JSON.stringify(input));
+        if (!result.ok) { setStatus('Scope review refused. Refresh inventory and try again.', true); return; }
+        const draft = result.body;
+        const details = document.createElement('pre');
+        details.textContent = JSON.stringify(draft, null, 2);
+        const confirmation = document.createElement('input');
+        confirmation.type = 'checkbox';
+        confirmation.id = 'grant-' + policy + '-confirm';
+        confirmation.checked = false;
+        const label = document.createElement('label');
+        const text = document.createElement('span');
+        text.textContent = ' I authorize exactly this connection and scope, and accept the displayed client trust limitations.';
+        label.append(confirmation, text);
+        const activate = document.createElement('button');
+        activate.id = 'grant-' + policy + '-activate';
+        activate.textContent = draft.mode === 'ask' ? 'Set Ask every time' : 'Authorize displayed scope';
+        activate.disabled = true;
+        confirmation.onchange = () => { activate.disabled = !confirmation.checked; };
+        activate.onclick = async () => {
+          if (!confirmation.checked) return;
+          activate.disabled = true;
+          try {
+            const saved = await api('POST', '/admin/api/personal-grants/activate', JSON.stringify({ draftId: draft.id, confirmed: true }));
+            setStatus(saved.ok ? 'Grant policy saved. No Alexa write was sent.' : 'Not saved. Review a fresh scope.', !saved.ok);
+            await loadGrants();
+          } catch (error) { fail(error); }
+        };
+        review.append(details, label, activate);
+      } catch (error) { fail(error); }
+    };
+    section.append(preview, review);
+    area.append(section);
+  };
+
+  addGrantForm({
+    policy: 'echo-notifications', title: 'Create reminders and start timers', key: 'echoes',
+    current: active.find((grant) => grant.client === selectedGrantClient && grant.policy === 'echo-notifications'),
+    recurrence: true,
+  });
+  addGrantForm({
+    policy: 'list-items', title: 'Add list items (account-level)', key: 'lists',
+    current: active.find((grant) => grant.client === selectedGrantClient && grant.policy === 'list-items'),
+    recurrence: false,
+  });
+
+  const policyTitle = document.createElement('h3');
+  policyTitle.textContent = 'Per-Echo notification policy';
+  area.append(policyTitle);
+  const timerIds = new Set(scope.timers.map((target) => target.id));
+  for (const [index, echo] of scope.notificationDevices.entries()) {
+    const section = document.createElement('fieldset');
+    const heading = document.createElement('legend');
+    heading.textContent = echo.name + ' (' + echo.id + ')';
+    section.append(heading);
+    const statePath = '/admin/api/personal-grants/policy?target=' + encodeURIComponent(echo.id)
+      + (selectedGrantClient ? '&client=' + encodeURIComponent(selectedGrantClient) : '');
+    const state = await api('GET', statePath);
+    if (!state.ok) { section.append('Policy state unavailable; no setting changed.'); area.append(section); continue; }
+    const disabledLabel = document.createElement('label');
+    const disabled = document.createElement('input');
+    disabled.type = 'checkbox';
+    disabled.id = 'echo-master-disabled-' + index;
+    disabled.checked = state.body.masterDisabled === true;
+    disabled.onchange = async () => {
+      disabled.disabled = true;
+      try {
+        const result = await api('POST', '/admin/api/personal-grants/policy', JSON.stringify({ target: echo.id, masterDisabled: disabled.checked }));
+        setStatus(result.ok ? 'Master Disabled policy updated for every MCP connection.' : 'Policy was not updated.', !result.ok);
+        await loadGrants();
+      } catch (error) { fail(error); }
+    };
+    const disabledText = document.createElement('span');
+    disabledText.textContent = ' Master Disabled (blocks every MCP notification action for this Echo)';
+    disabledLabel.append(disabled, disabledText);
+    section.append(disabledLabel);
+    for (const [task, taskTitle] of [['create-reminder', 'Create reminder'], ['create-timer', 'Start timer']]) {
+      if (task === 'create-timer' && !timerIds.has(echo.id)) continue;
+      if (!selectedGrantClient) continue;
+      const label = document.createElement('label');
+      const override = document.createElement('select');
+      override.id = 'echo-' + task + '-override-' + index;
+      for (const [value, text] of [
+        ['inherit', 'Inherit general grant'],
+        ['ask', 'Ask every time'],
+        ['allow', 'Allow under the general grant'],
+        ['deny', 'Deny'],
+      ]) {
+        const option = document.createElement('option');
+        option.value = value;
+        option.textContent = text;
+        override.append(option);
+      }
+      override.value = state.body.taskOverrides?.[task] || 'inherit';
+      override.onchange = async () => {
+        override.disabled = true;
+        try {
+          const result = await api('POST', '/admin/api/personal-grants/policy', JSON.stringify({
+            client: selectedGrantClient, target: echo.id, task, override: override.value,
+          }));
+          setStatus(result.ok ? taskTitle + ' policy updated for this connection.' : 'Policy was not updated.', !result.ok);
+          await loadGrants();
+        } catch (error) { fail(error); }
+      };
+      const text = document.createElement('span');
+      text.textContent = ' ' + taskTitle + ' (' + selectedGrantClient + ')';
+      label.append(override, text);
+      section.append(label);
+      const generalGrant = active.find((grant) => grant.client === selectedGrantClient
+        && grant.policy === 'echo-notifications' && grant.targets.includes(echo.id));
+      if (state.body.taskOverrides?.[task] === 'inherit') override.value = generalGrant ? 'inherit' : 'ask';
+    }
+    area.append(section);
+  }
+
+  const title = document.createElement('h3');
+  title.textContent = 'Active standing grants';
+  area.append(title);
+  for (const grant of active) {
+    const row = document.createElement('p');
+    const label = grant.policy === 'echo-notifications' ? 'reminder/timer creation' : 'list-item addition';
+    row.textContent = grant.client + ': ' + label + ' (' + grant.mode + ', revision ' + grant.revision
+      + (grant.policy === 'echo-notifications' ? ', repeating reminders ' + (grant.recurring === true ? 'permitted' : 'not permitted') : '')
+      + ') Targets: ' + grant.targets.join(', ');
+    const revoke = document.createElement('button');
+    revoke.textContent = 'Revoke immediately';
+    revoke.onclick = async () => {
+      revoke.disabled = true;
+      try {
+        const result = await api('POST', '/admin/api/personal-grants/revoke', JSON.stringify({ id: grant.id, confirmed: true }));
+        setStatus(result.ok ? 'Revoked for future dispatch. Already-sent operations are not cancelled.' : 'Revocation not recorded.', !result.ok);
+        await loadGrants();
+      } catch (error) { fail(error); }
+    };
+    row.append(revoke);
+    area.append(row);
+  }
+}
+
 const fromEntry = (id, name, kind, caps, entry, flags) => ({
   id, name, kind, caps, inCatalog: !!entry,
   flags: flags || {},
@@ -78,17 +341,20 @@ const fromEntry = (id, name, kind, caps, entry, flags) => ({
   group: entry ? entry.group || 'read-only' : 'read-only',
   disabled: !!(entry && entry.disabled),
   description: (entry && entry.description) || '',
-  extra: entry ? { groupKind: entry.groupKind, members: entry.members } : {},
+  extra: entry ? { groupKind: entry.groupKind, members: entry.members, personalNotifications: entry.personalNotifications, speaker: entry.speaker } : {},
   operations: (entry && entry.operations) || {},
 });
 
 async function load() {
   setStatus('Loading devices...');
+  await loadPersonalReviews();
+  await loadGrants();
   const result = await api('GET', '/admin/api/devices');
   const data = result.body;
   rows = (data.devices || []).map((d) => fromEntry(d.id, d.name, d.kind, d.capabilities || [], d.catalog, { unsupported: d.supported === false, readOnly: d.writable === false }));
   for (const c of data.catalogOnly || []) rows.push(fromEntry(c.id, '(not in Alexa now) ' + c.id, '', [], c.catalog));
   renderSpeakers(data.speakers || []);
+  await loadRecovery();
   if (data.status && data.status !== 'ok') setStatus('Alexa inventory unavailable (' + (data.health || data.reason || data.status) + '); showing the catalog only.', true);
   else setStatus('Loaded ' + rows.length + ' devices.');
   render();
@@ -100,11 +366,15 @@ const entryOf = (d) => {
   if (d.description.trim()) e.description = d.description.trim();
   if (d.extra.groupKind) e.groupKind = d.extra.groupKind;
   if (d.extra.members) e.members = d.extra.members;
+  if (typeof d.extra.personalNotifications === 'boolean') e.personalNotifications = d.extra.personalNotifications;
   if (Object.keys(d.operations).length) e.operations = d.operations;
+  const speaker = speakerRows.find((s) => s.id === d.id);
+  if (speaker && (speaker.catalog?.speaker || Object.keys(speaker.flags || {}).length)) e.speaker = speaker.flags;
+  else if (d.extra.speaker) e.speaker = d.extra.speaker;
   return e;
 };
 
-const OPS = [['power_on', 'PowerController', 'on'], ['power_off', 'PowerController', 'off'], ['brightness', 'BrightnessController', 'brightness'], ['open', 'ModeController', 'open'], ['close', 'ModeController', 'close'], ['stop', 'ModeController', 'stop'], ['step', 'ModeController', 'step']];
+const OPS = [['power_on', 'PowerController', 'on'], ['power_off', 'PowerController', 'off'], ['brightness', 'BrightnessController', 'brightness'], ['open', 'ModeController', 'open'], ['close', 'ModeController', 'close'], ['stop', 'ModeController', 'stop'], ['step', 'ModeController', 'step'], ['temperature', 'ThermostatController', 'temperature'], ['thermostat_mode', 'ThermostatController', 'thermostat mode'], ['volume', 'Speaker', 'volume'], ['mute', 'Speaker', 'mute']];
 
 function operationsCell(d, locked) {
   const cell = document.createElement('div');
@@ -112,9 +382,11 @@ function operationsCell(d, locked) {
   for (const [op, cap, label] of OPS) {
     if (!d.caps.some((c) => String(c).includes(cap))) continue;
     const s = document.createElement('select');
-    s.title = 'Override for ' + label + ': (default) follows the group';
+    const thermostat = op === 'temperature' || op === 'thermostat_mode' ||
+      ((op === 'power_on' || op === 'power_off') && (['THERMOSTAT', 'AIR_CONDITIONER'].includes(d.kind) || d.caps.some((c) => String(c).includes('ThermostatController'))));
+    s.title = thermostat ? 'Thermostat changes always require approval; deny blocks them.' : 'Override for ' + label + ': (default) follows the group';
     s.add(new Option(label + ': default', ''));
-    for (const m of ['allow', 'approve', 'deny']) s.add(new Option(label + ': ' + m, m));
+    for (const m of ['allow', 'approve', 'deny']) s.add(new Option(label + ': ' + m + (thermostat && m === 'allow' ? ' (approval required)' : ''), m));
     s.value = d.operations[op] || '';
     s.onchange = () => { if (s.value) d.operations[op] = s.value; else delete d.operations[op]; changed(d); };
     cell.append(s);
@@ -130,38 +402,118 @@ function renderSpeakers(list) {
   body.textContent = '';
   for (const s of list) {
     const f = s.flags || {};
+    let speakerChanged = false;
+    let notificationChanged = false;
     const tr = body.insertRow();
     tr.insertCell().textContent = s.name + (s.online ? '' : ' (offline)');
     const save = () => {
       const speaker = {};
-      for (const k of ['announce', 'urgent', 'volume']) if (f[k]) speaker[k] = true;
+      for (const k of ['announce', 'urgent', 'volume', 'urgentBoost']) if (f[k]) speaker[k] = true;
       if (typeof f.volumeMax === 'number') speaker.volumeMax = f.volumeMax;
+      if (typeof f.urgentVolume === 'number') speaker.urgentVolume = f.urgentVolume;
       if (f.features && f.features.length) speaker.features = f.features;
+      const device = rows.find((d) => d.id === s.id && d.inCatalog);
+      const entry = { ...(device ? entryOf(device) : s.catalog || {}), category: device ? device.category : s.catalog?.category || 'other' };
+      if (s.catalog?.speaker || speakerChanged) entry.speaker = speaker;
+      if (notificationChanged) {
+        entry.personalNotifications = s.personalNotifications;
+        if (device) device.extra.personalNotifications = s.personalNotifications;
+      }
       clearTimeout(timers.get(s.id));
       setStatus('Saving...');
       timers.set(s.id, setTimeout(async () => {
         try {
-          const result = await api('PATCH', '/admin/api/catalog', JSON.stringify({ set: { [s.id]: { category: 'other', speaker } } }));
-          if (result.ok) setStatus('Saved (backed up before the change).');
+          const result = await api('PATCH', '/admin/api/catalog', JSON.stringify({ set: { [s.id]: entry } }));
+          if (result.ok) { s.catalog = entry; speakerChanged = false; notificationChanged = false; setStatus('Saved (backed up before the change).'); }
           else setStatus('Not saved: ' + (result.body.reason || result.body.error || result.status), true);
         } catch (error) { fail(error); }
       }, 400));
     };
+    const notifications = document.createElement('input');
+    notifications.type = 'checkbox';
+    notifications.checked = !!s.personalNotifications;
+    notifications.onchange = () => { s.personalNotifications = notifications.checked; notificationChanged = true; save(); };
+    tr.insertCell().append(notifications);
     for (const k of ['announce', 'urgent', 'volume']) {
       const box = document.createElement('input');
       box.type = 'checkbox';
       box.checked = !!f[k];
-      box.onchange = () => { f[k] = box.checked; save(); };
+      box.onchange = () => { f[k] = box.checked; speakerChanged = true; save(); };
       tr.insertCell().append(box);
     }
     const max = document.createElement('input');
     max.type = 'number';
     max.min = '0';
-    max.max = '100';
+    max.max = '10';
+    max.step = '0.1';
     max.placeholder = 'default';
-    max.value = typeof f.volumeMax === 'number' ? String(f.volumeMax) : '';
-    max.onchange = () => { if (max.value === '') delete f.volumeMax; else f.volumeMax = Math.max(0, Math.min(100, Math.round(Number(max.value)))); save(); };
+    max.value = typeof f.volumeMax === 'number' ? String(f.volumeMax / 10) : '';
+    max.onchange = () => {
+      if (!max.reportValidity()) return;
+      if (max.value === '') delete f.volumeMax;
+      else f.volumeMax = Math.round(max.valueAsNumber * 10);
+      speakerChanged = true;
+      save();
+    };
     tr.insertCell().append(max);
+    const boost = document.createElement('input');
+    boost.type = 'checkbox';
+    boost.checked = !!f.urgentBoost;
+    boost.onchange = () => { f.urgentBoost = boost.checked; speakerChanged = true; save(); };
+    tr.insertCell().append(boost);
+    const target = document.createElement('input');
+    target.type = 'number';
+    target.min = '0';
+    target.max = '10';
+    target.step = '1';
+    target.placeholder = '7';
+    target.value = typeof f.urgentVolume === 'number' ? String(f.urgentVolume / 10) : '';
+    target.onchange = () => {
+      if (!target.reportValidity()) return;
+      if (target.value === '') delete f.urgentVolume;
+      else f.urgentVolume = target.valueAsNumber * 10;
+      speakerChanged = true;
+      save();
+    };
+    tr.insertCell().append(target);
+    tr.insertCell().textContent = s.recoveryRef;
+  }
+}
+
+async function loadRecovery() {
+  const result = await api('GET', '/admin/api/volume-recovery');
+  if (!result.ok) throw new Error('volume recovery status unavailable');
+  const body = $('recovery');
+  body.textContent = '';
+  for (const record of result.body.records || []) {
+    const tr = body.insertRow();
+    for (const value of [
+      record.targetRef, record.boost, record.restore,
+      record.original / 10 + ' / ' + record.target / 10,
+      record.deadline || 'not scheduled',
+      record.overdue ? 'overdue' : record.speechUnresolved ? 'speech unresolved' : '',
+    ]) tr.insertCell().textContent = value;
+    const action = tr.insertCell();
+    if (record.canAcknowledge) {
+      const button = document.createElement('button');
+      button.textContent = 'Acknowledge';
+      button.onclick = async () => {
+        if (!confirm('For recovery ' + record.targetRef + ', confirm that the announcement has finished and you have checked the speaker volume yourself. This only closes the recovery record; it does not change the volume or prove restoration.')) return;
+        button.disabled = true;
+        try {
+          const response = await api('POST', '/admin/api/volume-recovery/acknowledge', JSON.stringify({
+            id: record.id, targetRef: record.targetRef, confirmed: true,
+          }));
+          if (!response.ok) throw new Error('Recovery is no longer eligible (' + response.status + ').');
+          await loadRecovery();
+          setStatus('Recovery acknowledged. No speaker command was sent.');
+        } catch (error) {
+          setStatus(error.message || 'Recovery acknowledgement failed.', true);
+          button.disabled = false;
+        }
+      };
+      action.append(button);
+    }
   }
 }
 function changed(d) {
@@ -268,6 +620,8 @@ function render() {
 }
 
 $('signin').onclick = () => signIn().catch((error) => setStatus('Sign-in failed: ' + error.message, true));
+$('refresh-personal').onclick = () => loadPersonalReviews().catch(fail);
+$('refresh-grants').onclick = () => loadGrants().catch(fail);
 for (const id of ['q', 'fc', 'fg', 'fn', 'fd']) $(id).oninput = render;
 for (const c of CATEGORIES) $('fc').add(new Option(c, c));
 for (const g of GROUPS) $('fg').add(new Option(g, g));
@@ -275,7 +629,12 @@ for (const g of GROUPS) $('fg').add(new Option(g, g));
 $('download').onclick = () => {
   const devices = {};
   for (const d of rows) if (d.inCatalog) devices[d.id] = entryOf(d);
-  for (const s of speakerRows) if (Object.keys(s.flags || {}).length) devices[s.id] = { category: 'other', speaker: s.flags };
+  for (const s of speakerRows) {
+    if (s.catalog?.personalNotifications !== undefined || s.catalog?.speaker || Object.keys(s.flags || {}).length) {
+      devices[s.id] = { ...(devices[s.id] || s.catalog || { category: 'other' }) };
+      if (s.catalog?.speaker || Object.keys(s.flags || {}).length) devices[s.id].speaker = s.flags;
+    }
+  }
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([JSON.stringify({ version: 1, devices }, null, 2)], { type: 'application/json' }));
   a.download = 'device-catalog.json';
@@ -327,8 +686,16 @@ export function adminPage(nonce: string): string {
 <style nonce="${nonce}">${PAGE_STYLE}</style>
 <h2>Device catalog <span class="muted" id="count"></span></h2>
 <p id="status" class="muted"></p>
-<div id="login" hidden><p>Sign in as the owner to manage the device catalog.</p><button id="signin">Sign in</button></div>
+<div id="login" hidden><p>Sign in as the owner to manage the device catalog and review personal requests.</p><button id="signin">Sign in</button></div>
 <div id="app" hidden>
+<h2>Personal action approvals</h2>
+<p>Review the exact request. A decision does not send anything to Alexa; the requesting client must retry.</p>
+<button id="refresh-personal">Refresh approvals</button>
+<div id="personal-reviews"></div>
+<h2>Owner-approved standing grants</h2>
+<p>Only reminder creation, timer creation and list-item addition can use these grants. New grants and missing task settings default to Ask every time; task Allow is effective only inside the general Echo grant. Master Disabled blocks notifications to that Echo across all connections, including speak/announce and any associated urgent volume boost. Editing, deleting, stopping and standalone volume control are not included.</p>
+<button id="refresh-grants">Refresh grants</button>
+<div id="personal-grants"></div>
 <header>
   <input id="q" type="text" placeholder="Search name, id, type or note">
   <select id="fc"><option value="">All categories</option></select>
@@ -341,8 +708,11 @@ export function adminPage(nonce: string): string {
 </header>
 <table><thead><tr id="head"></tr></thead><tbody id="rows"></tbody></table>
 <h2>Echo speakers</h2>
-<p class="muted">Everything is off until you turn it on. Once any speaker is set here, only these settings decide (the SPEAK_TARGETS setting is ignored). Urgent: skips approval for the allowed urgent reasons. Volume ceiling: 0-100.</p>
-<table><thead><tr><th>Echo</th><th>Announce / speak</th><th>Urgent bypass</th><th>Allow volume</th><th>Volume ceiling</th></tr></thead><tbody id="speakers"></tbody></table>
+<p class="muted">Timers and reminders continue to enforce the existing notification allowlist and device capabilities. General Echo grants, task overrides and master Disabled are managed above. Speech settings are independent. Once any speaker has speech settings, those settings replace SPEAK_TARGETS. Urgent: skips approval for the allowed urgent reasons. Volume ceiling and urgent target use the Alexa 0-10 scale; the default urgent target is 7. Automatic boost also requires announce, urgent bypass and volume permissions.</p>
+<table><thead><tr><th>Echo</th><th>Timers / reminders</th><th>Announce / speak</th><th>Urgent bypass</th><th>Allow volume</th><th>Volume ceiling</th><th>Urgent boost</th><th>Urgent target</th><th>Recovery reference</th></tr></thead><tbody id="speakers"></tbody></table>
+<h2>Urgent volume recovery</h2>
+<p class="muted">Match the reference to a speaker above. Accepted is not observed; observed readback does not establish audible playback. Overdue, unknown, failed or unresolved entries require attention. Acknowledgement closes an eligible record without changing volume or asserting restoration. Refresh this page for current status.</p>
+<table><thead><tr><th>Recovery reference</th><th>Boost</th><th>Restore</th><th>Original / boost (0-10)</th><th>Estimated deadline (UTC)</th><th>Attention</th><th>Owner action</th></tr></thead><tbody id="recovery"></tbody></table>
 </div>
 <script nonce="${nonce}">${PAGE_SCRIPT}</script>
 `;

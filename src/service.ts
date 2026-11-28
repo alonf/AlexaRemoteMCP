@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
 import type { Server } from 'node:http';
 import { exportJWK, generateKeyPair } from 'jose';
 import { CatalogError, CatalogStore, loadCatalogFile } from './catalog.js';
@@ -12,6 +12,7 @@ import { createIssuer } from './issuer.js';
 import type { VaultClient } from './keyvault-session-store.js';
 import { KeyVaultSessionStore } from './keyvault-session-store.js';
 import { MutationService } from './mutation-service.js';
+import { PersonalService, personalDeviceId } from './personal-service.js';
 import { OidcSignIn } from './oidc-sign-in.js';
 import { OidcStore } from './oidc-store.js';
 import type { AlexaPort } from './ports.js';
@@ -20,8 +21,9 @@ import { httpsCallbackTransport } from './events/callback-transport.js';
 import { Delivery } from './events/delivery.js';
 import { healthWatcher } from './events/health-watch.js';
 import { SubscriptionStore } from './events/subscriptions.js';
-import { DEFAULT_VOLUME_MAX, SpeechService, type SpeakPolicy } from './speech-service.js';
+import { DEFAULT_VOLUME_MAX, SHARED_SPEECH_LIMIT, SPEECH_429_COOLDOWN_MS, SpeechService, type SpeakPolicy } from './speech-service.js';
 import { SqliteJournal } from './sqlite-journal.js';
+import { UrgentVolume } from './urgent-volume.js';
 
 export interface ServiceConfig {
   port: number;
@@ -44,8 +46,14 @@ export interface ServiceConfig {
   speakTargets: string[];
   speakUrgentReasons: string[];
   speakUrgentLimit: number;
+  speakSharedLimit: number;
+  speak429CooldownMs: number;
   speakVolumeMax: number;
   personalReads: boolean;
+  personalWrites: boolean;
+  personalNotificationTargets: string[];
+  personalChatConfirmation: boolean;
+  personalDestructiveWrites: boolean;
 }
 
 export class ConfigError extends Error {}
@@ -59,6 +67,11 @@ const REQUIRED = [
 ] as const;
 
 const list = (value: string | undefined) => (value ?? '').split(',').map((item) => item.trim()).filter(Boolean);
+const personalSwitch = (env: NodeJS.ProcessEnv, name: string): boolean => {
+  const value = env[name]?.trim().toLowerCase() || 'off';
+  if (value !== 'on' && value !== 'off') throw new ConfigError(`${name} must be on or off`);
+  return value === 'on';
+};
 
 // Names only in the error: values may be private and must never reach logs.
 export function loadConfig(env: NodeJS.ProcessEnv): ServiceConfig {
@@ -84,13 +97,28 @@ export function loadConfig(env: NodeJS.ProcessEnv): ServiceConfig {
   if (urgentReasons.some((reason) => !/^[a-z_]{1,32}$/.test(reason))) throw new ConfigError('SPEAK_URGENT_REASONS is invalid');
   const urgentLimit = env.SPEAK_URGENT_LIMIT?.trim() ? Number(env.SPEAK_URGENT_LIMIT) : 2;
   if (!Number.isInteger(urgentLimit) || urgentLimit < 1 || urgentLimit > 20) throw new ConfigError('SPEAK_URGENT_LIMIT must be 1 to 20');
+  const sharedLimit = env.SPEAK_SHARED_LIMIT?.trim() ? Number(env.SPEAK_SHARED_LIMIT) : SHARED_SPEECH_LIMIT;
+  if (!Number.isInteger(sharedLimit) || sharedLimit < 1 || sharedLimit > 100) throw new ConfigError('SPEAK_SHARED_LIMIT must be 1 to 100');
+  const cooldownMinutes = env.SPEAK_429_COOLDOWN_MINUTES?.trim() ? Number(env.SPEAK_429_COOLDOWN_MINUTES) : SPEECH_429_COOLDOWN_MS / 60_000;
+  if (!Number.isInteger(cooldownMinutes) || cooldownMinutes < 1 || cooldownMinutes > 10080) throw new ConfigError('SPEAK_429_COOLDOWN_MINUTES must be 1 to 10080');
   const volumeMax = env.SPEAK_VOLUME_MAX?.trim() ? Number(env.SPEAK_VOLUME_MAX) : DEFAULT_VOLUME_MAX;
   if (!Number.isInteger(volumeMax) || volumeMax < 0 || volumeMax > 100) throw new ConfigError('SPEAK_VOLUME_MAX must be 0 to 100');
+  const personalNotificationTargets = list(env.PERSONAL_NOTIFICATION_TARGETS);
+  if (personalNotificationTargets.some((target) => target === '*' || target.length > 256
+    || [...target].some((char) => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127))) {
+    throw new ConfigError('PERSONAL_NOTIFICATION_TARGETS must contain explicit device names or serials');
+  }
   return {
     speakUrgentReasons: urgentReasons,
     speakUrgentLimit: urgentLimit,
+    speakSharedLimit: sharedLimit,
+    speak429CooldownMs: cooldownMinutes * 60_000,
     speakVolumeMax: volumeMax,
     personalReads: env.LISTS_REMINDERS_READ?.trim().toLowerCase() === 'on',
+    personalWrites: env.LISTS_REMINDERS_WRITE?.trim().toLowerCase() === 'on',
+    personalNotificationTargets,
+    personalChatConfirmation: personalSwitch(env, 'PERSONAL_CHAT_CONFIRMATION'),
+    personalDestructiveWrites: personalSwitch(env, 'PERSONAL_DESTRUCTIVE_WRITES'),
     speakPolicy,
     speakTargets: list(env.SPEAK_TARGETS),
     port: Number(env.PORT ?? 8080),
@@ -155,7 +183,20 @@ async function loadApprovalKey(vault: VaultClient): Promise<Buffer> {
   return key;
 }
 
+async function loadPersonalKey(vault: VaultClient, mustExist: boolean): Promise<Buffer> {
+  const store = new KeyVaultSessionStore(vault, 'personal-data-key');
+  const existing = await store.load() as { key?: string } | null;
+  if (typeof existing?.key === 'string' && /^[0-9a-f]{64}$/i.test(existing.key)) return Buffer.from(existing.key, 'hex');
+  if (mustExist) throw new ConfigError('Personal operation key is unavailable; refusing to replace it');
+  const key = randomBytes(32);
+  await store.save({ key: key.toString('hex') });
+  return key;
+}
+
 export async function buildService(config: ServiceConfig, deps: ServiceDeps): Promise<{ server: Server; close: () => void }> {
+  if (config.personalWrites && config.actionModes?.personal !== 'approve') {
+    throw new ConfigError('Personal writes require ACTION_POLICY personal=approve');
+  }
   const keys = await loadIssuerKeys(deps.vault);
   const oidcStore = new OidcStore(config.oidcStorePath);
   const journal = new SqliteJournal(config.journalPath);
@@ -197,10 +238,53 @@ export async function buildService(config: ServiceConfig, deps: ServiceDeps): Pr
   const needsApproval = catalogEnabled || (modes !== undefined && CATEGORIES.some((category) => modes[category] === 'approve'));
   const eventsEnabled = config.eventCallbackHosts.length > 0;
   const speechOn = config.speakPolicy !== 'off';
-  const approvalSecret = needsApproval || eventsEnabled || config.speakPolicy === 'approve' ? await loadApprovalKey(deps.vault) : undefined;
-  const approvals = (needsApproval || config.speakPolicy === 'approve') && approvalSecret ? new ApprovalSigner(approvalSecret) : undefined;
+  let approvalSecret: Buffer | undefined;
+  let personalKey: Buffer | undefined;
+  try {
+    approvalSecret = needsApproval || eventsEnabled || config.speakPolicy === 'approve' || config.personalWrites
+      ? await loadApprovalKey(deps.vault) : undefined;
+    if (config.personalWrites || config.personalReads || speechOn) {
+      personalKey = await loadPersonalKey(deps.vault, journal.hasPersonalOperations() || journal.hasPersonalReviews() || journal.hasStandingGrants());
+      journal.ensurePersonalKey(createHmac('sha256', personalKey).update('personal-journal-key-check').digest('hex'));
+    }
+  } catch (error) {
+    oidcStore.close();
+    journal.close();
+    throw error;
+  }
+  const urgentVolume = new UrgentVolume(deps.alexa.port, journal.volumeRecovery, {
+    canRestore: (serial, original, boost) => {
+      const speaker = catalog.get().get(serial)?.speaker;
+      const ceiling = Math.min(speaker?.volumeMax ?? config.speakVolumeMax, config.speakVolumeMax);
+      return speechOn && speaker?.announce === true && speaker.urgent === true && speaker.volume === true
+        && speaker.urgentBoost === true && original <= ceiling && boost <= ceiling;
+    },
+  });
+  urgentVolume.start();
+  const approvals = (needsApproval || config.speakPolicy === 'approve' || config.personalWrites) && approvalSecret ? new ApprovalSigner(approvalSecret) : undefined;
+  const ownerReviews = personalKey ? journal.ownerReviews(personalKey) : undefined;
+  const notificationKey = personalKey;
+  const grants = personalKey ? journal.standingGrants(personalKey) : undefined;
+  ownerReviews?.cleanup(new Date());
+  const reviewCleanup = ownerReviews ? setInterval(() => {
+    try { ownerReviews.cleanup(new Date()); } catch { /* subsequent operations fail closed */ }
+  }, 60_000) : undefined;
+  reviewCleanup?.unref();
+  const personal = (config.personalWrites || config.personalReads) && personalKey
+    ? new PersonalService(deps.alexa.port, journal, personalKey, undefined, config.personalNotificationTargets, ownerReviews, `${config.publicBaseUrl}${ADMIN_PAGE_PATH}`, () => catalog.get(),
+      { ...(approvals ? { approvals } : {}), chatConfirmation: config.personalChatConfirmation,
+        destructiveWrites: config.personalDestructiveWrites, writesEnabled: config.personalWrites, ...(grants ? { grants } : {}) })
+    : undefined;
   const speech = speechOn
-    ? new SpeechService(deps.alexa.port, journal, { policy: config.speakPolicy, targets: config.speakTargets, urgentReasons: config.speakUrgentReasons, urgentLimit: config.speakUrgentLimit, volumeMax: config.speakVolumeMax, catalog: () => catalog.get() }, approvals)
+    ? new SpeechService(deps.alexa.port, journal, {
+      policy: config.speakPolicy, targets: config.speakTargets, urgentReasons: config.speakUrgentReasons,
+      urgentLimit: config.speakUrgentLimit, sharedLimit: config.speakSharedLimit,
+      cooldownMs: config.speak429CooldownMs, volumeMax: config.speakVolumeMax, catalog: () => catalog.get(),
+      ...(grants && notificationKey ? {
+        masterDisabled: (principal, echo) => !echo.deviceType
+          || grants.masterDisabled(principal, personalDeviceId(notificationKey, echo.serial, echo.deviceType)),
+      } : {}),
+    }, approvals, undefined, urgentVolume)
     : undefined;
   // With ACTION_POLICY set and no device list, the modes alone decide; a list only narrows them.
   const allowedTargets = new Set(config.mutationTargets.length > 0 ? config.mutationTargets : ['*']);
@@ -235,6 +319,9 @@ export async function buildService(config: ServiceConfig, deps: ServiceDeps): Pr
       mutations.onCompleted = (summary, status) => ring.publish('action.completed', { summary, status });
     }
     catalogService.onApprovalRequested = onApproval;
+    if (personal) {
+      personal.onApprovalRequested = () => ring.publish('approval.requested', { summary: 'A personal action is waiting for approval.', action: 'approve_or_decline' });
+    }
     if (speech) {
       speech.onApprovalRequested = onApproval;
       speech.onUrgent = (reason) => ring.publish('speech.urgent', { summary: 'An urgent announcement was made on an Echo.', reason });
@@ -250,11 +337,24 @@ export async function buildService(config: ServiceConfig, deps: ServiceDeps): Pr
     catalog: catalogService,
     adapter: deps.alexa.port,
     sessionHealth: deps.alexa.health,
+    volumeRecovery: journal.volumeRecovery,
+    ...(personal ? { personal } : {}),
+    ...(grants ? { grants, ownerAccountId: config.ownerAccountId,
+      grantConnections: async (owner: string) => {
+        const connections = await Promise.all(grants.connections(owner).map((id) => issuer.clientInfo(id)));
+        return connections.filter((connection) => connection !== undefined);
+      } } : {}),
   });
   const server = createHttpServer({
     adapter: deps.alexa.port,
     sessionHealth: deps.alexa.health,
-    authenticate: (request) => issuer.authenticate(request),
+    authenticate: async (request) => {
+      const auth = await issuer.authenticate(request);
+      if (auth && auth.extra?.principal === config.ownerAccountId && !auth.scopes.includes('admin')) {
+        try { grants?.observeConnection(config.ownerAccountId, auth.clientId); } catch { /* registry failure cannot widen authority */ }
+      }
+      return auth;
+    },
     allowedOrigins: [],
     resourceMetadataUrl: `${config.publicBaseUrl}/.well-known/oauth-protected-resource`,
     fallback: async (request, response) => {
@@ -262,6 +362,8 @@ export async function buildService(config: ServiceConfig, deps: ServiceDeps): Pr
     },
     ...(mutations ? { mutations } : {}),
     ...(config.personalReads ? { personalReads: true } : {}),
+    ...(personal ? { personal } : {}),
+    personalWrites: config.personalWrites,
     ...(speech ? { speech, urgentReasons: config.speakUrgentReasons } : {}),
     ...(catalogEnabled ? { catalog: catalogService } : {}),
     ...(delivery ? { events: delivery } : {}),
@@ -271,8 +373,10 @@ export async function buildService(config: ServiceConfig, deps: ServiceDeps): Pr
   return {
     server,
     close: () => {
+      urgentVolume.close();
       deps.alexa.stop();
       if (healthTimer) clearInterval(healthTimer);
+      if (reviewCleanup) clearInterval(reviewCleanup);
       void delivery?.stop();
       eventsStore?.close();
       oidcStore.close();

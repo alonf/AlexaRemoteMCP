@@ -10,7 +10,9 @@ import { PERMISSION_GROUPS } from './catalog.js';
 import { findDevices, listDevices, MAX_FIND_TERMS, MAX_STATE_IDS, readStates } from './inventory.js';
 import type { ApprovalInput } from './approval-gate.js';
 import type { DeviceCommand, MutationService } from './mutation-service.js';
+import type { TemperatureScale, ThermostatMode } from './thermostat.js';
 import type { AlexaPort } from './ports.js';
+import type { PersonalCommand, PersonalService } from './personal-service.js';
 import type { SessionHealth } from './session-manager.js';
 import { MAX_SPEECH_CHARS, type SpeechService } from './speech-service.js';
 import { summarizeListItems, summarizeLists, summarizeReminders } from './lists-reminders.js';
@@ -41,6 +43,8 @@ export interface HttpServerOptions {
   speech?: SpeechService;
   // Enables the read-only list and reminder tools (personal data, so opt-in).
   personalReads?: boolean;
+  personal?: PersonalService;
+  personalWrites?: boolean;
   urgentReasons?: readonly string[];
   // False hides the read tools (ACTION_POLICY query=deny). Defaults to true.
   readsAllowed?: boolean;
@@ -162,12 +166,19 @@ function buildMcpServer(options: HttpServerOptions, approval: ApprovalInput): Mc
 
     server.registerTool(
       'get_status',
-      { description: 'Alexa session health and the user\'s approvals that are still waiting (kind and time left only). Read-only: it cannot approve anything. Use after an approval or session-attention notification.' },
+      { description: 'Alexa session health and the user\'s approvals that are still waiting (no personal content). Read-only: it cannot approve anything. Use after an approval or session-attention notification.' },
       async (extra) => {
         if (!hasScope(extra.authInfo, 'read')) return denied();
         const principal = extra.authInfo?.extra?.principal;
         const pending = typeof principal === 'string' && options.pendingApprovals ? options.pendingApprovals(principal, now()) : [];
-        return asText({ session: options.sessionHealth(), pendingApprovals: pending });
+        try {
+          const personalPending = typeof principal === 'string' && options.personal ? options.personal.pendingOwnerReviewCount(principal) : undefined;
+          return asText({
+            session: options.sessionHealth(), pendingApprovals: pending,
+            ...(personalPending !== undefined ? { personalApprovalsWaiting: personalPending } : {}),
+            ...(personalPending && options.personal?.ownerReviewPage() ? { personalApprovalPage: options.personal.ownerReviewPage() } : {}),
+          });
+        } catch { return { isError: true, ...asText({ status: 'unavailable' }) }; }
       },
     );
 
@@ -260,12 +271,186 @@ function buildMcpServer(options: HttpServerOptions, approval: ApprovalInput): Mc
     );
     server.registerTool(
       'list_reminders',
-      { description: 'List the owner\'s Alexa reminders, alarms and timers: type, label, status and time. Read-only.' },
+      { description: 'List the owner\'s Alexa reminders, alarms and timers: type, label, status and time. Reminder repeat rules are included when recognized; next occurrence is unknown without a proven source field. Read-only.' },
       async (extra) => {
         if (!hasScope(extra.authInfo, 'read')) return denied();
         try { return asText({ reminders: summarizeReminders(await options.adapter.reminders()) }); } catch { return { isError: true, ...asText({ status: 'unavailable' }) }; }
       },
     );
+  }
+  const personal = options.personal;
+  if (personal && (options.personalWrites !== false || (options.personalReads && options.readsAllowed !== false))) {
+    server.registerTool(
+      'list_notification_devices',
+      { description: 'List the online, explicitly allowed Echo targets for personal notifications using opaque references.' },
+      async (extra) => {
+        const read = options.personalReads && options.readsAllowed !== false && hasScope(extra.authInfo, 'read');
+        const write = options.personalWrites !== false && hasScope(extra.authInfo, 'mutate');
+        if ((!read && !write) || typeof extra.authInfo?.extra?.principal !== 'string') return denied();
+        try { return asText({ devices: await personal.notificationDevices() }); }
+        catch { return { isError: true, ...asText({ status: 'unavailable' }) }; }
+      },
+    );
+  }
+  if (personal && options.personalReads && options.readsAllowed !== false) {
+    const registerRead = (name: string, description: string, shape: z.ZodRawShape, read: (input: Record<string, unknown>) => Promise<unknown>) =>
+      server.registerTool(name, { description, inputSchema: shape, annotations: { readOnlyHint: true, destructiveHint: false } },
+        async (input: Record<string, unknown>, extra) => {
+          if (!hasScope(extra.authInfo, 'read') || typeof extra.authInfo?.extra?.principal !== 'string') return denied();
+          try { return asText(await read(input)); }
+          catch { return { isError: true, ...asText({ status: 'unavailable' }) }; }
+        });
+    const deviceId = z.string().length(64);
+    const id = z.string().min(1).max(256);
+    const limit = z.number().int().min(1).max(100).optional();
+    registerRead('list_timers', 'Read at most 50 timers on one allowed Echo. Timing and names are included when available; bounded absence does not prove a failed write.',
+      { deviceId }, (input) => personal.timers(String(input.deviceId)));
+    registerRead('get_timer', 'Read one timer by its exact ID on the allowed Echo, not by matching its name.',
+      { deviceId, id }, (input) => personal.notification(String(input.deviceId), String(input.id), 'Timer'));
+    registerRead('list_device_reminders', 'Read at most 50 reminders on one allowed Echo, excluding timers and alarms. Recognized native repeat rules include their timezone; the next occurrence is unknown unless Alexa provides a proven next-time field.',
+      { deviceId }, (input) => personal.deviceReminders(String(input.deviceId)));
+    registerRead('get_reminder', 'Read one reminder by exact ID on the allowed Echo. Local time is not silently interpreted as UTC; recurring next time is reported unknown unless Alexa provides a proven source field.',
+      { deviceId, id }, (input) => personal.notification(String(input.deviceId), String(input.id), 'Reminder'));
+    registerRead('list_managed_lists', 'Read bounded list inventory with available type/version metadata. Existing list_lists remains unchanged.',
+      { limit }, (input) => personal.managementLists(typeof input.limit === 'number' ? input.limit : 50));
+    registerRead('get_list', 'Read one Alexa list by exact ID, with available management metadata.',
+      { listId: id }, (input) => personal.managementList(String(input.listId)));
+    registerRead('get_managed_list_items', 'Read bounded items with available versions and status; looks up only the first 100 upstream items.',
+      { listId: id, limit }, (input) => personal.managementItems(String(input.listId), typeof input.limit === 'number' ? input.limit : 50));
+    registerRead('get_list_item', 'Read one exact list/item reference within the documented first-100 lookup bound.',
+      { listId: id, itemId: id }, (input) => personal.managementItem(String(input.listId), String(input.itemId)));
+  }
+  if (personal && options.personalWrites !== false) {
+    server.registerTool(
+      'get_personal_approval_status',
+      {
+        description: 'Check the owner-web approval state for your own operation key without sending anything to Alexa.',
+        inputSchema: { operationKey: z.string().min(8).max(128) },
+      },
+      async ({ operationKey }, extra) => {
+        const principal = extra.authInfo?.extra?.principal;
+        if (!hasScope(extra.authInfo, 'mutate') || typeof principal !== 'string' || !extra.authInfo?.clientId) return denied();
+        try { return asText({ status: personal.ownerReviewStatus({ principal, client: extra.authInfo.clientId, operationKey }) }); }
+        catch { return { isError: true, ...asText({ status: 'unavailable' }) }; }
+      },
+    );
+    const registerPersonal = (name: string, description: string, shape: z.ZodRawShape, command: (input: Record<string, unknown>) => PersonalCommand) =>
+      server.registerTool(name, {
+        description,
+        inputSchema: {
+          ...shape,
+          operationKey: z.string().min(8).max(128).describe('Unique key for this exact request; reuse it to avoid duplicate writes.'),
+          approvalChannel: z.enum(['mcp', 'web']).optional().describe('Prefer MCP approval; choose web to explicitly use the authenticated owner-page alternative.'),
+          approvalId: z.string().max(2048).optional().describe('Signed ID from confirmation_required; use only after asking the user and receiving their own answer.'),
+          confirmed: z.boolean().optional().describe('The user answer to a signed confirmation request, never authorization by itself.'),
+        },
+      }, async (input: Record<string, unknown>, extra) => {
+        if (!hasScope(extra.authInfo, 'mutate')) return denied();
+        const principal = extra.authInfo?.extra?.principal;
+        if (typeof principal !== 'string' || !extra.authInfo?.clientId) return denied();
+        const reply = await personal.execute(
+          { principal, client: extra.authInfo.clientId, operationKey: String(input.operationKey) },
+          command(input),
+          { ...approval, ...(input.approvalChannel === 'web' ? { channel: 'web' as const } : {}),
+            confirmation: { approvalId: input.approvalId, confirmed: input.confirmed } },
+        );
+        if (reply.status === 'approval_required' && reply.approval) {
+          return { resultType: 'input_required', ...reply.approval } as never;
+        }
+        const failed = reply.status === 'rejected' || reply.status === 'key_conflict' || reply.status === 'not_dispatched';
+        return { ...(failed ? { isError: true } : {}), ...asText(reply) };
+      });
+    const listId = z.string().min(1).max(256);
+    const itemId = z.string().min(1).max(256);
+    const reminderRepeat = z.discriminatedUnion('pattern', [
+      z.object({ pattern: z.literal('daily') }).strict(),
+      z.object({ pattern: z.literal('weekdays') }).strict(),
+      z.object({
+        pattern: z.literal('weekly'),
+        weekdays: z.array(z.enum(['MO', 'TU', 'WE', 'TH', 'FR', 'SA', 'SU'])).min(1).max(7),
+      }).strict(),
+    ]);
+    const unverified = 'Requires exact-operation approval: native MCP when supported, signed chat confirmation only when explicitly enabled, or the authenticated owner-page alternative. Repeat the same operationKey and exact request only after approval. Accepted is not live verification; unknown must not be retried automatically.';
+    const echoGrant = 'A matching owner-approved standing grant may replace per-action approval only for its owner, authenticated connection and exact Echo target, subject to existing allowlists/capabilities, task overrides and master Disabled. Without a matching grant, use exact-request approval. Repeating reminders require separate explicit grant permission.';
+    const listGrant = 'A matching owner-approved standing grant may replace per-action approval only for its owner, authenticated connection and exact list ID. Without a matching grant, use exact-request approval.';
+    const grantOutcome = 'The grant does not satisfy confirmation the client or Alexa may still require. Accepted is not verified; unknown must not be retried automatically.';
+    registerPersonal(
+      'create_list', `Create a custom Alexa list. ${unverified}`,
+      { name: z.string().min(1).max(100) },
+      (input) => ({ kind: 'create-list', name: String(input.name) }),
+    );
+    registerPersonal(
+      'delete_list', `Delete a custom Alexa list and its contents, if an upstream version is available. ${unverified}`,
+      { listId }, (input) => ({ kind: 'delete-list', listId: String(input.listId) }),
+    );
+    server.registerTool(
+      'rename_list',
+      {
+        description: 'Report that renaming an Alexa list is unavailable; no safe consumer route has been established.',
+        inputSchema: { listId, name: z.string().min(1).max(100) },
+      },
+      async (_input, extra) => {
+        if (!hasScope(extra.authInfo, 'mutate') || typeof extra.authInfo?.extra?.principal !== 'string') return denied();
+        return { isError: true, ...asText({ status: 'unsupported', reason: 'route_not_established' }) };
+      },
+    );
+    registerPersonal(
+      'add_list_item', `Add an item to an Alexa list. ${listGrant} ${grantOutcome}`,
+      { listId, text: z.string().min(1).max(200) },
+      (input) => ({ kind: 'add-item', listId: String(input.listId), text: String(input.text) }),
+    );
+    registerPersonal(
+      'update_list_item', `Change the text or completion state of an item using its current upstream version. ${unverified}`,
+      { listId, itemId, text: z.string().min(1).max(200).optional(), completed: z.boolean().optional() },
+      (input) => ({
+        kind: 'update-item', listId: String(input.listId), itemId: String(input.itemId),
+        ...(typeof input.text === 'string' ? { text: input.text } : {}),
+        ...(typeof input.completed === 'boolean' ? { completed: input.completed } : {}),
+      }),
+    );
+    registerPersonal(
+      'delete_list_item', `Delete an item using its current upstream version. ${unverified}`,
+      { listId, itemId }, (input) => ({ kind: 'delete-item', listId: String(input.listId), itemId: String(input.itemId) }),
+    );
+    registerPersonal(
+      'create_reminder', `Create a one-time reminder on an allowed Echo. Supply an ISO timestamp with offset matching the IANA timezone. Optional intent defaults to direct; proactive-copy is client-declared and presence is client-delegated, not bridge-verified. Proactive copies are limited to 09:00 inclusive through before midnight in Asia/Jerusalem; missing grants, invalid schedules or unavailable targets are skipped without approval. The normal reminder remains the client's responsibility and is never changed by the bridge. Optional repeat patterns (daily, weekdays, or weekly with selected ISO weekdays MO-SU) are schema-recognized but currently unavailable: the pinned library does not establish a safe contract for this protected create route. Proactive repeating copies are skipped; direct repeating requests are rejected without approval or dispatch. ` +
+        `${echoGrant} ${grantOutcome}`,
+      {
+        deviceId: z.string().length(64), when: z.string().min(20).max(25),
+        timeZone: z.string().min(1).max(128), label: z.string().min(1).max(200), repeat: reminderRepeat.optional(),
+        intent: z.enum(['direct', 'proactive-copy']).optional(),
+      },
+      (input) => {
+        const repeat = input.repeat === undefined ? undefined : reminderRepeat.parse(input.repeat);
+        return {
+          kind: 'create-reminder', deviceId: String(input.deviceId), when: String(input.when),
+          timeZone: String(input.timeZone), label: String(input.label), ...(repeat ? { repeat } : {}),
+          ...(input.intent === 'direct' || input.intent === 'proactive-copy' ? { intent: input.intent } : {}),
+        };
+      },
+    );
+    registerPersonal(
+      'create_timer', `Start a timer on an allowed Echo for 1 second to 24 hours using a constrained English command. Optional names use 1–3 alphabetic words (at most 40 characters), excluding command/reserved words. Only en-US is supported; named timers remain experimental. Alexa may announce confirmation. ${echoGrant} ${grantOutcome}`,
+      { deviceId: z.string().length(64), durationSeconds: z.number().int().min(1).max(86_400), label: z.string().max(40).optional(), locale: z.string().min(2).max(16).optional() },
+      (input) => ({ kind: 'create-timer', deviceId: String(input.deviceId), durationSeconds: Number(input.durationSeconds),
+        label: typeof input.label === 'string' ? input.label : '', ...(typeof input.locale === 'string' ? { locale: input.locale } : {}) }),
+    );
+    const unsupportedNotification = (name: string, description: string) => server.registerTool(
+      name, { description, inputSchema: { id: z.string().min(1).max(256) } },
+      async (_input, extra) => {
+        if (!hasScope(extra.authInfo, 'mutate') || typeof extra.authInfo?.extra?.principal !== 'string') return denied();
+        return { isError: true, ...asText({ status: 'unsupported', reason: 'safe_route_not_established' }) };
+      },
+    );
+    unsupportedNotification('update_reminder', 'Report that modifying a reminder is unavailable; conditional writes are not established.');
+    unsupportedNotification('cancel_reminder', 'Report that cancelling a reminder occurrence is unavailable; conditional writes are not established.');
+    unsupportedNotification('delete_reminder', 'Report that deleting a reminder is unavailable; conditional writes are not established.');
+    unsupportedNotification('stop_reminder', 'Report that stopping a sounding reminder is unavailable; it will not be deleted or cancelled instead.');
+    unsupportedNotification('update_timer', 'Report that modifying a timer is unavailable.');
+    unsupportedNotification('cancel_timer', 'Report that cancelling a timer is unavailable; deletion is not substituted.');
+    unsupportedNotification('pause_timer', 'Report that pausing a timer is unavailable.');
+    unsupportedNotification('delete_timer', 'Report that deleting a timer is unavailable; safe conditional deletion is not established.');
+    unsupportedNotification('stop_timer', 'Report that stopping a sounding timer is unavailable; it will not be deleted, cancelled or paused instead.');
   }
   if (speech) {
     const urgentHint = options.urgentReasons?.length
@@ -313,28 +498,32 @@ function buildMcpServer(options: HttpServerOptions, approval: ApprovalInput): Mc
     server.registerTool(
       'set_volume',
       {
-        description: 'Set the volume (0-100, capped by the server) of one Echo from list_speakers. The owner may need to approve first. A reply of accepted means Alexa took the request, not that the volume changed.',
+        description: 'Set one Echo from list_speakers to an Alexa volume level (0-10, e.g. 7 for "Alexa, volume 7"), capped by the server. Use levelAlexa, not the legacy level field. The owner may need to approve first. Accepted means Alexa took the request, not that the volume changed.',
         inputSchema: {
           device: z.string().min(1).max(128),
-          level: z.number().int().min(0).max(100),
+          levelAlexa: z.number().int().min(0).max(10).optional().describe('Preferred: Alexa voice volume from 0 to 10. Supply exactly one of levelAlexa or level.'),
+          level: z.number().int().min(0).max(100).optional().describe('Legacy volume from 0 to 100. Do not combine with levelAlexa.'),
           approvalId: z.string().max(2048).optional().describe('From a confirmation_required reply. Only repeat the call with it after the user has said yes themselves.'),
           confirmed: z.boolean().optional().describe('true only if the user explicitly said yes; false if they said no.'),
         },
       },
-      async (input: { device: string; level: number; approvalId?: string | undefined; confirmed?: boolean | undefined }, extra) => {
+      async (input: { device: string; levelAlexa?: number | undefined; level?: number | undefined; approvalId?: string | undefined; confirmed?: boolean | undefined }, extra) => {
         if (!hasScope(extra.authInfo, 'mutate')) return denied();
         const principal = extra.authInfo?.extra?.principal;
         if (typeof principal !== 'string') return denied();
+        if ((input.levelAlexa === undefined) === (input.level === undefined)) {
+          return { isError: true, ...asText({ status: 'rejected', reason: 'specify_one_volume_level' }) };
+        }
         const reply = await speech.setVolume(
           { principal, client: extra.authInfo?.clientId ?? 'unknown' },
-          { device: input.device, level: input.level },
+          { device: input.device, level: input.levelAlexa === undefined ? input.level : input.levelAlexa * 10 },
           { ...approval, confirmation: { approvalId: input.approvalId, confirmed: input.confirmed } },
         );
         if (reply.status === 'approval_required' && reply.approval) {
           return { resultType: 'input_required', ...reply.approval } as never;
         }
         const failed = reply.status === 'rejected' || reply.status === 'not_dispatched' || reply.status === 'failed';
-        return { ...(failed ? { isError: true } : {}), ...asText(reply) };
+        return { ...(failed ? { isError: true } : {}), ...asText({ ...reply, ...(reply.level === undefined ? {} : { levelAlexa: reply.level / 10 }) }) };
       },
     );
   }
@@ -393,16 +582,47 @@ function buildMcpServer(options: HttpServerOptions, approval: ApprovalInput): Mc
       (input) => ({ kind: 'brightness', level: Number(input.brightness) }),
     );
     register(
-      'set_device_state',
-      'Act on one device: on, off, open or close (shutters), or set_brightness. For a shutter that is moving, stop it with action=stop and moving=up or down (the direction it is travelling now; this steps in that direction, so the motor is never reversed). step_up and step_down move a shutter a short step. The owner configures per device kind whether this is allowed, needs the owner\'s approval, or is refused.',
+      'thermostat_set_temperature',
+      'Set a thermostat setpoint with owner approval. Supply either temperature, or both lower and upper for a dual-setpoint thermostat. The current mode and advertised limits are checked; the fallback is 10–30 Celsius (50–86 Fahrenheit) when limits are unavailable. This does not change mode.',
       {
         id: idSchema,
-        action: z.enum(['on', 'off', 'open', 'close', 'stop', 'step_up', 'step_down', 'set_brightness']),
-        moving: z.enum(['up', 'down']).optional().describe('Required for stop: the direction the shutter is moving right now.'),
-        brightness: z.number().int().min(0).max(100).optional(),
+        scale: z.enum(['CELSIUS', 'FAHRENHEIT']),
+        temperature: z.number().optional(),
+        lower: z.number().optional(),
+        upper: z.number().optional(),
         operationKey: keySchema,
       },
       (input) => {
+        const scale = input.scale as TemperatureScale;
+        if (typeof input.temperature === 'number' && input.lower === undefined && input.upper === undefined) {
+          return { kind: 'temperature', scale, temperature: input.temperature };
+        }
+        if (input.temperature === undefined && typeof input.lower === 'number' && typeof input.upper === 'number') {
+          return { kind: 'temperature', scale, lower: input.lower, upper: input.upper };
+        }
+        return undefined;
+      },
+    );
+    register(
+      'thermostat_set_mode',
+      'Set an advertised thermostat mode with owner approval. This does not change its setpoints.',
+      { id: idSchema, mode: z.enum(['HEAT', 'COOL', 'AUTO', 'OFF', 'ECO']), operationKey: keySchema },
+      (input) => ({ kind: 'thermostat_mode', mode: input.mode as ThermostatMode }),
+    );
+    register(
+      'set_device_state',
+      'Act on one device: on, off, open or close (shutters), or set_brightness. For a shutter that is moving, stop it with action=stop and moving=up or down (the direction it is travelling now; this steps in that direction, so the motor is never reversed). step_up and step_down move a shutter a short step. For TVs, AV activities and hubs: on/off, set_volume (0-100, only for devices with Alexa.Speaker), volume_up/volume_down by steps (1-10, for devices with Alexa.StepSpeaker), mute and unmute. Turning an AV activity on or off starts or ends that activity. The owner configures per device kind whether this is allowed, needs the owner\'s approval, or is refused.',
+      {
+        id: idSchema,
+        action: z.enum(['on', 'off', 'open', 'close', 'stop', 'step_up', 'step_down', 'set_brightness', 'set_volume', 'volume_up', 'volume_down', 'mute', 'unmute']),
+        moving: z.enum(['up', 'down']).optional().describe('Required for stop: the direction the shutter is moving right now.'),
+        brightness: z.number().int().min(0).max(100).optional(),
+        volume: z.number().int().min(0).max(100).optional().describe('Required for set_volume.'),
+        steps: z.number().int().min(1).max(10).optional().describe('For volume_up and volume_down; defaults to 1.'),
+        operationKey: keySchema,
+      },
+      (input) => {
+        const steps = typeof input.steps === 'number' ? input.steps : 1;
         switch (input.action) {
           case 'on': return { kind: 'power', on: true };
           case 'off': return { kind: 'power', on: false };
@@ -412,6 +632,11 @@ function buildMcpServer(options: HttpServerOptions, approval: ApprovalInput): Mc
           case 'step_down': return { kind: 'position', direction: 'step_down' };
           case 'stop':
             return input.moving === 'up' || input.moving === 'down' ? { kind: 'position', direction: input.moving === 'up' ? 'stop_up' : 'stop_down' } : undefined;
+          case 'set_volume': return typeof input.volume === 'number' ? { kind: 'volume', level: input.volume } : undefined;
+          case 'volume_up': return { kind: 'volume_step', steps };
+          case 'volume_down': return { kind: 'volume_step', steps: -steps };
+          case 'mute': return { kind: 'mute', muted: true };
+          case 'unmute': return { kind: 'mute', muted: false };
           default: return typeof input.brightness === 'number' ? { kind: 'brightness', level: input.brightness } : undefined;
         }
       },

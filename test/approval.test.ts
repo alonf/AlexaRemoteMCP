@@ -19,6 +19,8 @@ const devices = {
     },
     { applianceId: 'heater-1', friendlyName: 'Floor heating', applianceTypes: ['HEATER'], capabilities: [cap('Alexa.PowerController')] },
     { applianceId: 'lock-1', friendlyName: 'Front lock', applianceTypes: ['SMARTLOCK'], capabilities: [cap('Alexa.PowerController')] },
+    { entityId: 'thermostat-1', friendlyName: 'Thermostat', displayCategories: { primary: { value: 'THERMOSTAT' } },
+      legacyAppliance: { entityId: 'thermostat-1', applianceId: 'thermostat-app-1', capabilities: [cap('Alexa.ThermostatController', { configuration: { supportedModes: ['COOL', 'OFF'] } })] } },
   ],
 };
 
@@ -51,11 +53,11 @@ async function start(policy = 'light=allow,cover=approve,heater=approve') {
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`;
   let id = 0;
-  const call = async (args: Record<string, unknown>, extra: Record<string, unknown> = MRTR, token = 'owner') => {
+  const call = async (args: Record<string, unknown>, extra: Record<string, unknown> = MRTR, token = 'owner', name = 'set_device_state') => {
     const response = await fetch(url, {
       method: 'POST',
       headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: ++id, method: 'tools/call', params: { name: 'set_device_state', arguments: args, ...extra } }),
+      body: JSON.stringify({ jsonrpc: '2.0', id: ++id, method: 'tools/call', params: { name, arguments: args, ...extra } }),
     });
     const result = ((await response.json()) as { result: Record<string, unknown> }).result;
     const text = (result.content as Array<{ text: string }> | undefined)?.[0]?.text;
@@ -182,5 +184,17 @@ test('allow mode needs no approval at all', async () => {
     const out = await s.call({ id: 'blind-1', action: 'close' }, {});
     assert.equal(out.body?.status, 'accepted');
     assert.deepEqual(s.adapter.writes[0]?.args, ['blind-1', { action: 'setModeValue', instance: 'Blind.Position', mode: 'Position.Down' }]);
+  } finally { await s.stop(); }
+});
+
+test('the thermostat mode tool uses MRTR approval even when AC is allowed', async () => {
+  const s = await start('ac=allow');
+  try {
+    const args = { id: 'thermostat-1', mode: 'COOL' };
+    const { requestState } = asked((await s.call(args, MRTR, 'owner', 'thermostat_set_mode')).result);
+    assert.equal(s.adapter.writes.length, 0);
+    const done = await s.call(args, accept(requestState), 'owner', 'thermostat_set_mode');
+    assert.equal(done.body?.status, 'accepted');
+    assert.deepEqual(s.adapter.writes[0]?.args, ['thermostat-1', { action: 'setThermostatMode', 'thermostatMode.value': 'COOL' }]);
   } finally { await s.stop(); }
 });

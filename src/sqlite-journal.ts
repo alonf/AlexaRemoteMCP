@@ -5,6 +5,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { hashArguments, type JournalBegin, type JournalRecord } from './journal.js';
 import type { Outcome } from './outcomes.js';
 import type { OperationStore } from './ports.js';
+import { VolumeRecoveryStore } from './volume-recovery-store.js';
+import { SpeechThrottle } from './speech-throttle.js';
+import { OwnerReviewStore } from './owner-review-store.js';
+import { StandingGrantStore } from './standing-grant-store.js';
 
 interface Row {
   operation_id: string;
@@ -48,6 +52,8 @@ function toRecord(row: Row): JournalRecord {
 // Rollback-journal mode with full sync and a single writer process (see design D4).
 export class SqliteJournal implements OperationStore {
   private readonly db: DatabaseSync;
+  readonly volumeRecovery: VolumeRecoveryStore;
+  readonly speechThrottle: SpeechThrottle;
 
   constructor(path: string) {
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
@@ -79,6 +85,8 @@ export class SqliteJournal implements OperationStore {
       decided_at TEXT,
       operation_id TEXT
     )`);
+    this.volumeRecovery = new VolumeRecoveryStore(this.db);
+    this.speechThrottle = new SpeechThrottle(this.db);
   }
 
   // The signed request state is never stored; only its nonce, so a state can be consumed once.
@@ -139,7 +147,7 @@ export class SqliteJournal implements OperationStore {
         .prepare(`SELECT ${COLUMNS} FROM operations WHERE principal = ? AND operation_key = ?`)
         .get(context.principal, context.operationKey) as unknown as Row | undefined;
       if (existing) {
-        return existing.arguments_hash === record.argumentsHash
+        return existing.client === context.client && existing.arguments_hash === record.argumentsHash
           ? { kind: 'replayed', record: toRecord(existing) }
           : { kind: 'key_conflict' };
       }
@@ -154,6 +162,55 @@ export class SqliteJournal implements OperationStore {
       .prepare(`SELECT ${COLUMNS} FROM operations WHERE operation_id = ? AND principal = ?`)
       .get(operationId, principal) as unknown as Row | undefined;
     return row ? toRecord(row) : undefined;
+  }
+
+  async getByOperationKey(principal: string, operationKey: string): Promise<JournalRecord | undefined> {
+    const row = this.db
+      .prepare(`SELECT ${COLUMNS} FROM operations WHERE principal = ? AND operation_key = ?`)
+      .get(principal, operationKey) as unknown as Row | undefined;
+    return row ? toRecord(row) : undefined;
+  }
+
+  hasPersonalOperations(): boolean {
+    return this.db.prepare("SELECT 1 FROM operations WHERE operation LIKE 'personal-%' LIMIT 1").get() !== undefined;
+  }
+
+  hasPersonalReviews(): boolean {
+    const table = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'personal_reviews'").get();
+    return table !== undefined && this.db.prepare('SELECT 1 FROM personal_reviews LIMIT 1').get() !== undefined;
+  }
+
+  ownerReviews(key: Buffer): OwnerReviewStore {
+    return new OwnerReviewStore(this.db, key);
+  }
+
+  standingGrants(key: Buffer): StandingGrantStore {
+    return new StandingGrantStore(this.db, key);
+  }
+
+  hasStandingGrants(): boolean {
+    const tables = [
+      'standing_grants',
+      'standing_policy_grants',
+      'standing_policy_master_disabled',
+      'standing_policy_task_overrides',
+      'standing_policy_audit',
+      'standing_policy_versions',
+      'standing_grant_connections',
+    ];
+    return tables.some((name) => {
+      const exists = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name);
+      return exists !== undefined && this.db.prepare(`SELECT 1 FROM ${name} LIMIT 1`).get() !== undefined;
+    });
+  }
+
+  ensurePersonalKey(fingerprint: string): void {
+    this.db.exec('CREATE TABLE IF NOT EXISTS personal_metadata (name TEXT PRIMARY KEY, value TEXT NOT NULL)');
+    const row = this.db.prepare("SELECT value FROM personal_metadata WHERE name = 'key'").get() as { value: string } | undefined;
+    if (row?.value === fingerprint) return;
+    if (this.hasPersonalOperations() || this.hasPersonalReviews() || this.hasStandingGrants()) throw new Error('Personal operation key does not match the journal');
+    this.db.prepare("INSERT INTO personal_metadata(name, value) VALUES ('key', ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value")
+      .run(fingerprint);
   }
 
   // Marks every incomplete record unknown. Nothing is sent to Amazon for them.

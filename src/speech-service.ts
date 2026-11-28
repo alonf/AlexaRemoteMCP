@@ -5,13 +5,16 @@ import { normalizeWrite, type Outcome, type OutcomeStatus } from './outcomes.js'
 import type { AlexaPort } from './ports.js';
 import type { Catalog, SpeakerFlags } from './catalog.js';
 import type { OperationContext, SqliteJournal } from './sqlite-journal.js';
+import { urgentSpeechDelay, type UrgentVolume } from './urgent-volume.js';
 
 export type SpeakPolicy = 'off' | 'approve' | 'allow';
 export const MAX_SPEECH_CHARS = 250;
 export const DEFAULT_VOLUME_MAX = 70;
 export const SPEECH_LIMIT = { count: 5, windowMs: 10 * 60_000 };
+export const SHARED_SPEECH_LIMIT = 2;
+export const SPEECH_429_COOLDOWN_MS = 15 * 60_000;
 
-export type SpeechRefusal = 'invalid_text' | 'invalid_level' | 'target_not_allowed' | 'device_offline' | 'rate_limited' | 'speech_off' | ApprovalRefusal;
+export type SpeechRefusal = 'invalid_text' | 'invalid_level' | 'target_not_allowed' | 'device_offline' | 'rate_limited' | 'speech_off' | 'master_disabled' | ApprovalRefusal;
 
 export interface SpeechReply {
   status: OutcomeStatus | 'approval_required' | 'confirmation_required';
@@ -32,6 +35,7 @@ export interface Echo {
   serial: string;
   name: string;
   online: boolean;
+  deviceType?: string;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -56,7 +60,10 @@ export function echoesOf(body: unknown): Echo[] {
     const serial = device.serialNumber;
     const name = device.accountName;
     if (typeof serial !== 'string' || typeof name !== 'string' || !serial || !name) continue;
-    found.push({ serial, name, online: device.online === true });
+    found.push({
+      serial, name, online: device.online === true,
+      ...(typeof device.deviceType === 'string' ? { deviceType: device.deviceType } : {}),
+    });
   }
   return found;
 }
@@ -68,13 +75,25 @@ export class SpeechService {
   onApprovalRequested?: (summary: string) => void;
   onUrgent?: (reason: string) => void;
   private readonly urgentAttempts: number[] = [];
+  private throttleFault = false;
 
   constructor(
     private readonly adapter: AlexaPort,
     private readonly journal: SqliteJournal,
-    private readonly settings: { policy: SpeakPolicy; targets: readonly string[]; urgentReasons?: readonly string[]; urgentLimit?: number; volumeMax?: number; catalog?: () => Catalog },
+    private readonly settings: {
+      policy: SpeakPolicy;
+      targets: readonly string[];
+      urgentReasons?: readonly string[];
+      urgentLimit?: number;
+      volumeMax?: number;
+      catalog?: () => Catalog;
+      sharedLimit?: number;
+      cooldownMs?: number;
+      masterDisabled?: (principal: string, echo: Echo) => boolean;
+    },
     private readonly approvals: ApprovalSigner | undefined,
     private readonly now: () => Date = () => new Date(),
+    private readonly urgentVolume?: UrgentVolume,
   ) {}
 
   // Once any Echo has speaker flags in the catalog, the flags decide and SPEAK_TARGETS is ignored.
@@ -91,6 +110,11 @@ export class SpeechService {
     if (this.flagged()) return this.flags(echo)?.[use] === true;
     const { targets } = this.settings;
     return targets.includes('*') || targets.some((t) => t.toLowerCase() === echo.name.toLowerCase() || t === echo.serial);
+  }
+
+  private masterDisabled(principal: string, echo: Echo): boolean {
+    try { return this.settings.masterDisabled?.(principal, echo) ?? false; }
+    catch { return true; }
   }
 
   async speakers(): Promise<Speaker[]> {
@@ -126,6 +150,9 @@ export class SpeechService {
     if (chosen.some((e) => e === undefined)) return { status: 'rejected', reason: 'target_not_allowed' };
     const targets = [...new Map((chosen as Echo[]).map((e) => [e.serial, e])).values()];
     if (targets.some((e) => !e.online)) return { status: 'rejected', reason: 'device_offline' };
+    if (targets.some((echo) => this.masterDisabled(context.principal, echo))) {
+      return { status: 'rejected', reason: 'master_disabled' };
+    }
     const at = this.now().getTime();
     const reason = typeof request.reason === 'string' ? request.reason.trim().toLowerCase() : '';
     const urgent = reason !== '' && (this.settings.urgentReasons ?? []).includes(reason)
@@ -133,6 +160,14 @@ export class SpeechService {
     // Over the urgent limit is a refusal, never a downgrade to the approval path.
     if (urgent && this.overLimit(at, this.urgentAttempts, this.settings.urgentLimit ?? 2)) return { status: 'rejected', reason: 'rate_limited' };
     if (!urgent && this.overLimit(at)) return { status: 'rejected', reason: 'rate_limited' };
+    try {
+      if (this.throttleFault) return { status: 'not_dispatched' };
+      if (this.journal.speechThrottle.blocked(at, this.settings.sharedLimit ?? SHARED_SPEECH_LIMIT, SPEECH_LIMIT.windowMs)) {
+        return { status: 'rejected', reason: 'rate_limited' };
+      }
+    } catch {
+      return { status: 'not_dispatched' };
+    }
 
     const serials = targets.map((e) => e.serial).sort();
     const targetId = `speech:${digest(serials.join('|'))}`;
@@ -161,13 +196,52 @@ export class SpeechService {
       try { this.journal.linkApproval(nonce, operationId); } catch { /* audit link only */ }
     }
 
+    try {
+      if (this.throttleFault || !this.journal.speechThrottle.reserve(this.now().getTime(), this.settings.sharedLimit ?? SHARED_SPEECH_LIMIT, SPEECH_LIMIT.windowMs)) {
+        await this.journal.end(operationId, { status: 'not_dispatched' }, this.now());
+        return { status: 'rejected', reason: 'rate_limited', operationId };
+      }
+    } catch {
+      try { await this.journal.end(operationId, { status: 'not_dispatched' }, this.now()); } catch { /* journal unavailable */ }
+      return { status: 'not_dispatched', operationId };
+    }
     (urgent ? this.urgentAttempts : this.attempts).push(this.now().getTime());
+    const preparation = urgent && this.urgentVolume
+      ? await Promise.allSettled(targets.map(async (echo) => {
+        const flags = this.flags(echo);
+        const target = flags?.announce && flags.urgent && flags.volume && flags.urgentBoost
+          ? Math.min(flags.urgentVolume ?? 70, flags.volumeMax ?? this.settings.volumeMax ?? DEFAULT_VOLUME_MAX, this.settings.volumeMax ?? DEFAULT_VOLUME_MAX)
+          : undefined;
+        return this.urgentVolume?.prepare(echo.serial, target, operationId, urgentSpeechDelay(text),
+          () => targets.every((targetEcho) => !this.masterDisabled(context.principal, targetEcho)));
+      }))
+      : [];
+    const recoveryIds = preparation.flatMap((item) => item.status === 'fulfilled' && item.value ? [item.value] : []);
+    const failedPreparation = preparation.some((item) => item.status === 'rejected');
+    if (!failedPreparation && targets.some((echo) => this.masterDisabled(context.principal, echo))) {
+      this.urgentVolume?.cancelUnsentSpeech(recoveryIds, operationId);
+      try { await this.journal.end(operationId, { status: 'not_dispatched' }, this.now()); } catch { /* recovery reports unknown */ }
+      return { status: 'rejected', reason: 'master_disabled', operationId };
+    }
+    const begun = failedPreparation ? [] : this.urgentVolume?.beginSpeech(recoveryIds, operationId) ?? [];
+    if (failedPreparation || begun.length !== recoveryIds.length) {
+      this.urgentVolume?.cancelUnsentSpeech(recoveryIds, operationId);
+      try { await this.journal.end(operationId, { status: 'not_dispatched' }, this.now()); } catch { /* recovery reports unknown */ }
+      return { status: 'not_dispatched', operationId };
+    }
     if (urgent) {
       try { this.onUrgent?.(reason); } catch { /* the doorbell never blocks the announcement */ }
     }
     let outcome: Outcome;
     try {
       const response = await this.adapter.speak(serials, request.mode, text);
+      if (response.status === 'rate_limited') {
+        try {
+          this.journal.speechThrottle.cooldown(this.now().getTime() + (response.retryAfterMs ?? this.settings.cooldownMs ?? SPEECH_429_COOLDOWN_MS));
+        } catch {
+          this.throttleFault = true;
+        }
+      }
       outcome = normalizeWrite(response, (body) => {
         if (isRecord(body) && ((Array.isArray(body.errors) && body.errors.length > 0) || body.success === false)) return { status: 'failed' };
         return { status: 'accepted' };
@@ -175,6 +249,7 @@ export class SpeechService {
     } catch {
       outcome = { status: 'unknown' };
     }
+    this.urgentVolume?.finishSpeech(begun, operationId, outcome.status === 'accepted' || outcome.status === 'not_dispatched');
     try { await this.journal.end(operationId, outcome, this.now()); } catch { /* recovery reports unknown */ }
     return { status: outcome.status, operationId };
   }
@@ -209,7 +284,7 @@ export class SpeechService {
     if (this.settings.policy === 'approve') {
       const gate: { nonce: string } | GateReply = await gateApproval(
         { signer: this.approvals, journal: this.journal, now: this.now, onApprovalRequested: this.onApprovalRequested },
-        context, targetId, 'volume', parameters, `set the volume of ${echo.name} to ${level}`, approval, process.env.CHAT_CONFIRMATION !== 'off',
+        context, targetId, 'volume', parameters, `set the volume of ${echo.name} to ${level / 10} out of 10`, approval, process.env.CHAT_CONFIRMATION !== 'off',
       );
       if ('status' in gate) return gate as SpeechReply;
       nonce = gate.nonce;
@@ -228,10 +303,12 @@ export class SpeechService {
     this.attempts.push(at);
     let outcome: Outcome;
     try {
-      outcome = normalizeWrite(await this.adapter.setVolume(echo.serial, level), (body) => {
+      const write = () => this.adapter.setVolume(echo.serial, level);
+      const response = this.urgentVolume ? await this.urgentVolume.explicitVolume(echo.serial, write) : await write();
+      outcome = response ? normalizeWrite(response, (body) => {
         if (isRecord(body) && ((Array.isArray(body.errors) && body.errors.length > 0) || body.success === false)) return { status: 'failed' };
         return { status: 'accepted' };
-      });
+      }) : { status: 'not_dispatched' };
     } catch {
       outcome = { status: 'unknown' };
     }

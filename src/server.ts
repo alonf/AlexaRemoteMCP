@@ -6,6 +6,7 @@ import type { AlexaPort } from './ports.js';
 import { cachedInventory } from './inventory-cache.js';
 import { buildService, loadConfig } from './service.js';
 import { SessionManager } from './session-manager.js';
+import { createLiveAlexaPort } from './live-alexa-port.js';
 
 const REFRESH_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const INVENTORY_MAX_AGE_MS = 10 * 60 * 1000;
@@ -33,23 +34,7 @@ async function main(): Promise<void> {
     return new AlexaAdapter(client as unknown as AlexaProbeClient);
   };
   const inventory = cachedInventory(() => current().smartHomeDevices(), INVENTORY_MAX_AGE_MS);
-  const port: AlexaPort = {
-    echoDevices: () => current().echoDevices(),
-    smartHomeDevices: () => inventory.read(),
-    smartHomeGroups: () => current().smartHomeGroups(),
-    routines: (limit) => current().routines(limit),
-    deviceState: (id, entityType) => current().deviceState(id, entityType),
-    dnd: () => current().dnd(),
-    discover: () => current().discover(),
-    controlDevice: (id, parameters) => current().controlDevice(id, parameters),
-    runRoutine: (device, routine) => current().runRoutine(device, routine),
-    setDnd: (device, enabled) => current().setDnd(device, enabled),
-    speak: (serials, mode, text) => current().speak(serials, mode, text),
-    setVolume: (serial, level) => current().setVolume(serial, level),
-    lists: () => current().lists(),
-    listItems: (listId, limit) => current().listItems(listId, limit),
-    reminders: () => current().reminders(),
-  };
+  const port = createLiveAlexaPort(current, () => inventory.read());
 
   const service = await buildService(config, {
     vault,
