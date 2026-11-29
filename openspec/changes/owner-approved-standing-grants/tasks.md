@@ -1,6 +1,6 @@
 # Tasks
 
-All work below is unperformed. In each implementation group, write and run the behavioral tests first and retain the expected failing evidence before implementing the behavior. Automated tests use synthetic fixtures and the existing no-network guard.
+In each implementation group, write and run the behavioral tests first and retain the expected failing evidence before implementing the behavior. Automated tests use synthetic fixtures and the existing no-network guard.
 
 **Authorization boundary:** stop after group 6 and report the local result. Do not push, deploy, activate production grants, initialize a live Amazon session or dispatch live Alexa calls. Group 7 requires a separate new owner request and recorded pilot authorization; this change request is not that authorization.
 
@@ -51,11 +51,13 @@ All work below is unperformed. In each implementation group, write and run the b
 
 ## 7. Separately authorized actual-client pilot
 
-- [ ] 7.1 Only after a separate owner request, obtain recorded approval for any publish/deployment step, the exact authenticated connection, private scope snapshots, parameters, timing and live pilot calls; verify the approval is distinct from this implementation request and includes required live preflight/read access.
-- [ ] 7.2 After separately authorized rollout, have the owner activate only the reviewed pilot scopes through the authenticated admin UI; verify the displayed exact Echo/list IDs, connection binding and recurrence permission match the recorded approval, with no automatic activation.
-- [ ] 7.3 Through the intended actual MCP client, send exactly one approved reminder, one timer and one list-item addition; verify each operation's audit/grant use and bounded independent readback, recording accepted separately from verified and stopping on unknown without resend or cleanup writes.
+- [x] 7.1 Only after a separate owner request, obtain recorded approval for any publish/deployment step, the exact authenticated connection, private scope snapshots, parameters, timing and live pilot calls; verify the approval is distinct from this implementation request and includes required live preflight/read access.
+- [x] 7.2 After separately authorized rollout, have the owner activate only the reviewed pilot scopes through the authenticated admin UI; verify the displayed exact Echo/list IDs, connection binding and recurrence permission match the recorded approval, with no automatic activation.
+- [x] 7.3 Through the intended actual MCP client, send exactly one approved reminder, one timer and one list-item addition; verify each operation's audit/grant use and bounded independent readback, recording accepted separately from verified and stopping on unknown without resend or cleanup writes.
 - [ ] 7.4 Verify native repeat rule and reliable next scheduled time only if the pilot reminder was expressly approved as recurring; otherwise obtain separate later approval and leave recurrence live compatibility unverified. Verify no repeated one-time fallback or invented next time is reported.
 - [ ] 7.5 Record actual client/provider confirmation behavior and owner revocation results, using a denied post-revocation request or mocks rather than an unapproved fourth Alexa write; verify sanitized evidence documents residual limitations before any support claim.
+
+On 2026-11-29, after separate approvals for read-only preflight, exact scope activation and the three live actions, the owner reported that the intended client accepted each action, that bounded readback independently matched each, and that audit confirmed grant use for all three. The owner reported no client/provider confirmation. These results were not independently inspected by the CLI. The owner chose to retain the two pilot grants; revocation has not been tested. Recurring creation remains unavailable and was not tested. No cleanup or additional live write was authorized.
 
 ## Workflow follow-up
 
