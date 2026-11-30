@@ -217,6 +217,29 @@ test('management reads need only read scope and do not register writes when writ
   } finally { await service.stop(); }
 });
 
+test('reminder version diagnostic is read-only, scoped, and returns no personal fields', async () => {
+  const off = await serve(false);
+  try {
+    const tools = (await off.rpc('owner', 'tools/list', {})).result?.tools?.map((t) => t.name) ?? [];
+    assert.equal(tools.includes('inspect_reminder_version'), false);
+  } finally { await off.stop(); }
+  const service = await serve(true, false, ['Synthetic Echo']);
+  Object.assign(service.adapter, { reminders: async () => ({ notifications: [{
+    id: 'private-reminder', type: 'Reminder', status: 'ON', deviceSerialNumber: 'private-echo',
+    deviceType: 'type-1', reminderLabel: 'private-label', version: 'private-version',
+  }] }) });
+  try {
+    const devices = await service.rpc('owner', 'tools/call', { name: 'list_notification_devices', arguments: {} });
+    const id = JSON.parse(devices.result?.content?.[0]?.text ?? '{}').devices[0].id;
+    const args = { name: 'inspect_reminder_version', arguments: { deviceId: id, id: 'private-reminder' } };
+    const diagnostic = await service.rpc('owner', 'tools/call', args);
+    assert.equal(JSON.parse(diagnostic.result?.content?.[0]?.text ?? '{}').versionShape, 'string');
+    assert.doesNotMatch(JSON.stringify(diagnostic), /private-reminder|private-label|private-echo|private-version/);
+    assert.equal((await service.rpc('noread', 'tools/call', args)).result?.isError, true);
+    assert.equal(service.adapter.writes.length, 0);
+  } finally { await service.stop(); }
+});
+
 test('MCP list continuation is private, scope-bound and leaves the legacy read unchanged', async () => {
   const service = await serve(true);
   Object.assign(service.adapter, { listItemsPage: async (_id: string, _limit: number, token?: string) =>

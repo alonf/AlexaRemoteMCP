@@ -82,6 +82,17 @@ interface NotificationDevice {
   customerId?: string;
 }
 
+type ReminderVersionShape = 'absent' | 'null' | 'positive_integer' | 'other_number' | 'string' | 'other';
+
+function reminderVersionShape(item: Record<string, unknown>): ReminderVersionShape {
+  if (!Object.hasOwn(item, 'version')) return 'absent';
+  if (item.version === null) return 'null';
+  if (version(item.version)) return 'positive_integer';
+  if (typeof item.version === 'number') return 'other_number';
+  if (typeof item.version === 'string') return 'string';
+  return 'other';
+}
+
 interface ManagedNotification {
   id: string;
   status: string;
@@ -94,6 +105,7 @@ interface ManagedNotification {
   timeZone?: string;
   repeat?: NormalizedReminderRepeat;
   nextOccurrence?: { state: 'unknown'; reason: 'source_semantics_unavailable' };
+  versionShape?: ReminderVersionShape;
 }
 
 const unknownNextOccurrence = { state: 'unknown' as const, reason: 'source_semantics_unavailable' as const };
@@ -218,7 +230,7 @@ export class PersonalService {
       .map(({ id, name }) => ({ id, name })), complete: true };
   }
 
-  private async notifications(deviceId: string, type: 'Timer' | 'Reminder'): Promise<ManagedNotification[]> {
+  private async notifications(deviceId: string, type: 'Timer' | 'Reminder', inspectVersion = false): Promise<ManagedNotification[]> {
     const device = (await this.notificationInventory()).find((candidate) => candidate.id === deviceId);
     if (!device) throw new Error('Target unavailable');
     const body = await this.adapter.reminders();
@@ -245,6 +257,7 @@ export class PersonalService {
           id: item.id, status: item.status,
           ...(typeof label === 'string' && validText(label, 200) ? { label } : {}),
           ...(version(item.version) ? { version: item.version } : {}),
+          ...(inspectVersion && type === 'Reminder' ? { versionShape: reminderVersionShape(item) } : {}),
           ...(type !== 'Timer' || durationSeconds === undefined ? {} : { durationSeconds }),
           ...(type !== 'Timer' || remainingSeconds === undefined ? {} : { remainingSeconds }),
           ...(when === undefined ? {} : { when }),
@@ -274,6 +287,14 @@ export class PersonalService {
     const found = items.filter((item) => item.id === id);
     if (found.length !== 1) throw new Error('Notification unavailable');
     return { fetchedAt: this.now().toISOString(), cached: false, notification: found[0] };
+  }
+
+  async reminderVersionDiagnostic(deviceId: string, id: string) {
+    if (!safeReference(id)) throw new Error('Invalid reference');
+    const items = await this.notifications(deviceId, 'Reminder', true);
+    const found = items.filter((item) => item.id === id);
+    if (found.length !== 1 || found[0]?.versionShape === undefined) throw new Error('Notification unavailable');
+    return { fetchedAt: this.now().toISOString(), cached: false as const, versionShape: found[0].versionShape };
   }
 
   private async listInventory(): Promise<Record<string, unknown>[]> {

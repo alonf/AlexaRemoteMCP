@@ -701,6 +701,40 @@ test('notification management filters type and device, validates timing and reje
   } finally { journal.close(); }
 });
 
+test('reminder version diagnostic returns only field shape for an exact allowed reminder', async () => {
+  const journal = new SqliteJournal(':memory:');
+  const reminder: Record<string, unknown> = {
+    id: 'private-reminder-id', type: 'Reminder', status: 'ON', deviceSerialNumber: 'private-echo',
+    deviceType: 'type-1', reminderLabel: 'private-reminder-label',
+  };
+  const notifications = [reminder];
+  const alexa = new FakeAlexa({
+    echo: { devices: [{ serialNumber: 'private-echo', deviceType: 'type-1', accountName: 'Synthetic Echo', online: true }] },
+    reminders: { notifications },
+  });
+  const service = makeService(alexa, journal, undefined, ['private-echo']);
+  try {
+    const device = (await service.notificationDevices())[0]!.id;
+    assert.equal('versionShape' in (await service.notification(device, 'private-reminder-id', 'Reminder')).notification!, false);
+    assert.equal('versionShape' in (await service.deviceReminders(device)).reminders[0]!, false);
+    for (const [value, shape] of [
+      [undefined, 'absent'], [null, 'null'], [42, 'positive_integer'], [0, 'other_number'],
+      ['private-version-value', 'string'], [{ secret: 'private-version-value' }, 'other'],
+    ] as const) {
+      if (value === undefined) delete reminder.version;
+      else reminder.version = value;
+      const diagnostic = await service.reminderVersionDiagnostic(device, 'private-reminder-id');
+      assert.equal(diagnostic.versionShape, shape);
+      assert.doesNotMatch(JSON.stringify(diagnostic), /private-reminder-id|private-reminder-label|private-echo|private-version-value|"version":42/);
+    }
+    await assert.rejects(service.reminderVersionDiagnostic(device, 'not-this-reminder'));
+    await assert.rejects(service.reminderVersionDiagnostic('wrong-device', 'private-reminder-id'));
+    notifications.push({ ...reminder });
+    await assert.rejects(service.reminderVersionDiagnostic(device, 'private-reminder-id'), /Ambiguous/);
+    assert.equal(alexa.writes.length, 0);
+  } finally { journal.close(); }
+});
+
 test('recurring reminder reads normalize recognized rules and never promote alarmTime to a next occurrence', async () => {
   const journal = new SqliteJournal(':memory:');
   const baseRule = {
