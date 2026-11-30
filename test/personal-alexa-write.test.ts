@@ -91,6 +91,8 @@ test('personal transport fails closed without its specific patch', async () => {
     assert.equal(called, false);
     await assert.rejects(new AlexaAdapter({ getListsV2() { called = true; } } as unknown as AlexaProbeClient).lists(), { message: 'Alexa read failed' });
     await assert.rejects(new AlexaAdapter({ getDevices() { called = true; } } as unknown as AlexaProbeClient).personalEchoDevices(), { message: 'Alexa read failed' });
+    await assert.rejects(new AlexaAdapter({ _options: { amazonPage: 'amazon.com' }, httpsGet() { called = true; } } as unknown as AlexaProbeClient)
+      .listItemsPage('list', 10), { message: 'Alexa read failed' });
     assert.equal(called, false);
   } finally {
     Object.defineProperty(AlexaRemote, 'personalProofPatchVersion', descriptor);
@@ -104,7 +106,9 @@ test('personal reads hide identifiers and response bodies from upstream diagnost
     request.on('end', () => {
       dispatches++;
       response.writeHead(200, { 'content-type': 'application/json' });
-      response.end('{"listInfoList":[{"listName":"Synthetic list"}],"itemInfoList":[{"itemName":"Synthetic item"}],"notifications":[{"reminderLabel":"Synthetic reminder"}],"devices":[{"serialNumber":"private-echo-id"}]}');
+      response.end(request.url?.includes('/items/fetch')
+        ? '{"itemInfoList":[{"itemName":"Synthetic item"}],"nextToken":"private-page-token"}'
+        : '{"listInfoList":[{"listName":"Synthetic list"}],"itemInfoList":[{"itemName":"Synthetic item"}],"notifications":[{"reminderLabel":"Synthetic reminder"}],"devices":[{"serialNumber":"private-echo-id"}]}');
     });
   });
   server.listen(0, '127.0.0.1');
@@ -123,10 +127,12 @@ test('personal reads hide identifiers and response bodies from upstream diagnost
     const adapter = new AlexaAdapter(remote as unknown as AlexaProbeClient);
     assert.deepEqual(await adapter.lists(), [{ listName: 'Synthetic list' }]);
     assert.deepEqual(await adapter.listItems('private-list-id', 3), [{ itemName: 'Synthetic item' }]);
+    assert.deepEqual(await adapter.listItemsPage('private-list-id', 3, 'private-request-token'),
+      { items: [{ itemName: 'Synthetic item' }], nextToken: 'private-page-token' });
     assert.deepEqual(await adapter.reminders(), { listInfoList: [{ listName: 'Synthetic list' }], itemInfoList: [{ itemName: 'Synthetic item' }], notifications: [{ reminderLabel: 'Synthetic reminder' }], devices: [{ serialNumber: 'private-echo-id' }] });
     await adapter.personalEchoDevices();
-    assert.equal(dispatches, 4);
-    assert.doesNotMatch(logs.join('\n'), /Synthetic|private-list-id|private-echo-id/);
+    assert.equal(dispatches, 5);
+    assert.doesNotMatch(logs.join('\n'), /Synthetic|private-list-id|private-echo-id|private-page-token|private-request-token/);
   } finally {
     https.request = originalRequest;
     server.closeAllConnections();
@@ -192,6 +198,15 @@ test('personal paths dispatch once and redact payloads on success and faults', a
         assert.deepEqual(await dispatchPersonalWrite(remote, 'amazon.com', entry.command), { status: 'unknown' });
         assert.equal(dispatches, count + 1);
       }
+      const adapter = new AlexaAdapter(remote as unknown as AlexaProbeClient);
+      for (const code of [401, 409, 429, 503]) {
+        status = code;
+        responseBody = '{"itemInfoList":[],"nextToken":"private-response-token"}';
+        const before = dispatches;
+        await assert.rejects(adapter.listItemsPage('private-list-id', 5, 'private-request-token'), { message: 'Alexa read failed' });
+        assert.equal(dispatches, before + 1);
+      }
+      assert.doesNotMatch(logs.join('\n'), /private-list-id|private-request-token|private-response-token/);
     }
     status = 200;
     responseBody = '{"id":"timer-1","label":"Synthetic timer"}';

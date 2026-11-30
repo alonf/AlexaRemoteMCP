@@ -103,6 +103,34 @@ export class AlexaAdapter implements AlexaPort {
     return personalRead((callback) => this.client.getListItemsV2(listId, { limit }, callback));
   }
 
+  async listItemsPage(listId: string, limit: number, nextToken?: string): Promise<{ items: unknown[]; nextToken?: string }> {
+    const page = this.client._options?.amazonPage ?? '';
+    const patch = AlexaRemote as unknown as { connectivityProofPatchVersion?: number; personalProofPatchVersion?: number };
+    if (patch.connectivityProofPatchVersion !== 1 || patch.personalProofPatchVersion !== 2
+      || !/^amazon\.[a-z.]+$/.test(page) || !listId || listId.length > 256 || listId === '.' || listId === '..'
+      || [...listId].some((char) => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127)
+      || !Number.isInteger(limit) || limit < 1 || limit > 100
+      || (nextToken !== undefined && (nextToken.length === 0 || nextToken.length > 2048))) {
+      throw new Error('Alexa read failed');
+    }
+    const body = await read((callback) => this.client.httpsGet(
+      `https://www.${page}/alexashoppinglists/api/v2/lists/${encodeURIComponent(listId)}/items/fetch?limit=${limit}`,
+      callback,
+      { method: 'POST', data: JSON.stringify(nextToken === undefined ? {} : { nextToken }), proofPrivate: true, proofSafeWrite: true, isRetry: true },
+    ));
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('Alexa read failed');
+    const result = body as Record<string, unknown>;
+    if (!Array.isArray(result.itemInfoList) || result.itemInfoList.length > limit
+      || (result.nextToken !== undefined && result.nextToken !== null
+        && (typeof result.nextToken !== 'string' || result.nextToken.length === 0 || result.nextToken.length > 2048))) {
+      throw new Error('Alexa read failed');
+    }
+    return {
+      items: result.itemInfoList,
+      ...(typeof result.nextToken === 'string' ? { nextToken: result.nextToken } : {}),
+    };
+  }
+
   reminders(): Promise<unknown> {
     return personalRead((callback) => this.client.getNotifications(false, callback));
   }

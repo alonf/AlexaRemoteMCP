@@ -293,11 +293,12 @@ function buildMcpServer(options: HttpServerOptions, approval: ApprovalInput): Mc
     );
   }
   if (personal && options.personalReads && options.readsAllowed !== false) {
-    const registerRead = (name: string, description: string, shape: z.ZodRawShape, read: (input: Record<string, unknown>) => Promise<unknown>) =>
+    const registerRead = (name: string, description: string, shape: z.ZodRawShape, read: (input: Record<string, unknown>, context: { principal: string; client: string }) => Promise<unknown>) =>
       server.registerTool(name, { description, inputSchema: shape, annotations: { readOnlyHint: true, destructiveHint: false } },
         async (input: Record<string, unknown>, extra) => {
-          if (!hasScope(extra.authInfo, 'read') || typeof extra.authInfo?.extra?.principal !== 'string') return denied();
-          try { return asText(await read(input)); }
+          const principal = extra.authInfo?.extra?.principal;
+          if (!hasScope(extra.authInfo, 'read') || typeof principal !== 'string') return denied();
+          try { return asText(await read(input, { principal, client: extra.authInfo?.clientId ?? '' })); }
           catch { return { isError: true, ...asText({ status: 'unavailable' }) }; }
         });
     const deviceId = z.string().length(64);
@@ -315,10 +316,12 @@ function buildMcpServer(options: HttpServerOptions, approval: ApprovalInput): Mc
       { limit }, (input) => personal.managementLists(typeof input.limit === 'number' ? input.limit : 50));
     registerRead('get_list', 'Read one Alexa list by exact ID, with available management metadata.',
       { listId: id }, (input) => personal.managementList(String(input.listId)));
-    registerRead('get_managed_list_items', 'Read bounded items with available versions and status; looks up only the first 100 upstream items.',
-      { listId: id, limit }, (input) => personal.managementItems(String(input.listId), typeof input.limit === 'number' ? input.limit : 50));
-    registerRead('get_list_item', 'Read one exact list/item reference within the documented first-100 lookup bound.',
-      { listId: id, itemId: id }, (input) => personal.managementItem(String(input.listId), String(input.itemId)));
+    registerRead('get_managed_list_items', 'Experimental, source-only and not live-verified: read one page of list items. Opaque continuations bind owner, OAuth connection and list; they expire within five minutes and may be invalidated by restart or capacity. At most 10 pages or 1,000 items; no consistent snapshot.',
+      { listId: id, limit, cursor: z.string().length(43).optional() }, (input, context) =>
+        personal.managementItemsPage(context, String(input.listId), typeof input.limit === 'number' ? input.limit : 50,
+          typeof input.cursor === 'string' ? input.cursor : undefined));
+    registerRead('get_list_item', 'Experimental, source-only and not live-verified: read one exact list/item reference within at most 10 pages and 1,000 items; unavailable does not prove deletion.',
+      { listId: id, itemId: id }, (input) => personal.managementItemPaginated(String(input.listId), String(input.itemId)));
   }
   if (personal && options.personalWrites !== false) {
     server.registerTool(

@@ -18,6 +18,7 @@ export function createLiveAlexaPort(current: () => AlexaPort, readInventory: () 
     setVolume: (serial, level) => current().setVolume(serial, level),
     lists: () => current().lists(),
     listItems: (listId, limit) => current().listItems(listId, limit),
+    listItemsPage: (listId, limit, nextToken) => current().listItemsPage(listId, limit, nextToken),
     reminders: () => current().reminders(),
     personalWrite: (command) => current().personalWrite(command),
   };

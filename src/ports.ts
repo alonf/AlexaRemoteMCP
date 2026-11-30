@@ -32,6 +32,7 @@ export interface AlexaPort {
   setVolume(serial: string, level: number): Promise<WriteResponse>;
   lists(): Promise<unknown>;
   listItems(listId: string, limit: number): Promise<unknown>;
+  listItemsPage(listId: string, limit: number, nextToken?: string): Promise<{ items: unknown[]; nextToken?: string }>;
   reminders(): Promise<unknown>;
   personalWrite(command: PersonalWrite): Promise<WriteResponse>;
 }

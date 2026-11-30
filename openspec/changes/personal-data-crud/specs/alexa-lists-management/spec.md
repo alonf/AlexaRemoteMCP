@@ -35,6 +35,25 @@ The server SHALL provide opt-in, authorized, bounded enumeration and exact-resou
 - **WHEN** the upstream response is paginated or the configured result bound is reached
 - **THEN** the server preserves established pagination or states the limitation, and does not claim that an absent item was deleted merely because it was outside the returned subset
 
+### Requirement: Experimental list-item continuation
+The server SHALL provide paginated list-item management reads and exact-item lookup across at most 10 pages and 1,000 items. It SHALL preserve legacy reads and mutation lookup bounds. Cursors SHALL be opaque, authenticated and bound to the principal, connection and list. Upstream tokens SHALL remain private. Pagination SHALL remain experimental until separately authorized live verification.
+
+#### Scenario: Continue a management read
+- **WHEN** an authorized caller supplies a valid cursor for the same principal, connection and list
+- **THEN** the server returns the next bounded page and an opaque continuation when more source data is available
+
+#### Scenario: Invalid continuation or source page
+- **WHEN** a cursor is expired, tampered with or bound to another principal, connection or list, or the source returns a malformed page, repeated token or duplicate item identity
+- **THEN** the server fails closed without exposing the upstream token or claiming a complete result
+
+#### Scenario: Exact lookup reaches its bound
+- **WHEN** a selected item is not found before the lookup limit or a page cannot be fetched
+- **THEN** the server reports an incomplete or unavailable lookup rather than claiming deletion or exhaustive absence
+
+#### Scenario: Inventory changes between pages
+- **WHEN** items change during pagination
+- **THEN** the server does not claim a consistent snapshot or infer deletion solely from absence
+
 ### Requirement: Personal-data authorization
 List writes SHALL be opt-in, require mutate scope and signed exact-operation approval, and fail closed on unavailable authorization, approval or durable recording. Native MCP approval SHALL be preferred; chat fallback SHALL require explicit default-off personal opt-in. Destructive actions SHALL require explicit configuration. Approval SHALL expire, be single-use and bind caller/client, operation/key, target, keyed arguments, current state and flow version.
 

@@ -5,7 +5,7 @@ import { AlexaAdapter, type AlexaProbeClient } from '../src/alexa-adapter.js';
 import { createLiveAlexaPort } from '../src/live-alexa-port.js';
 import type { AlexaTransportDiagnostic } from '../src/ports.js';
 
-type Captured = { path: string; flags: { method?: string; data?: string; proofDiagnostic?: (event: AlexaTransportDiagnostic) => void; proofSkipThrottleRetry?: boolean } };
+type Captured = { path: string; flags: { method?: string; data?: string; proofDiagnostic?: (event: AlexaTransportDiagnostic) => void; proofSkipThrottleRetry?: boolean; proofPrivate?: boolean; proofSafeWrite?: boolean; isRetry?: boolean } };
 type HttpCallback = (error: Error | null, result: unknown) => void;
 type TestRemote = {
   _options: object;
@@ -59,6 +59,44 @@ test('adapter invokes the pinned library with its actual probe signatures', asyn
   assert.deepEqual(JSON.parse(calls[8]!.flags.data!), {
     deviceSerialNumber: 'echo-test', deviceType: 'test-type', enabled: true,
   });
+});
+
+test('private list pages preserve continuation and reject invalid requests and responses', async () => {
+  const remote = new AlexaRemote() as unknown as TestRemote;
+  remote._options = { amazonPage: 'amazon.com' };
+  const calls: Captured[] = [];
+  let response: unknown = { itemInfoList: [{ itemId: 'item-1' }], nextToken: 'private-token' };
+  let failure: Error | null = null;
+  remote.httpsGet = (path, callback, flags = {}) => {
+    calls.push({ path, flags });
+    callback(failure, response);
+  };
+  const adapter = new AlexaAdapter(remote as unknown as AlexaProbeClient) as unknown as {
+    listItemsPage(list: string, limit: number, token?: string): Promise<unknown>;
+  };
+  assert.deepEqual(await adapter.listItemsPage('list/1', 100), { items: [{ itemId: 'item-1' }], nextToken: 'private-token' });
+  assert.match(calls[0]!.path, /\/lists\/list%2F1\/items\/fetch\?limit=100$/);
+  assert.equal(calls[0]!.flags.method, 'POST');
+  assert.equal(calls[0]!.flags.proofPrivate, true);
+  assert.equal(calls[0]!.flags.proofSafeWrite, true);
+  assert.equal(calls[0]!.flags.isRetry, true);
+  assert.deepEqual(JSON.parse(calls[0]!.flags.data!), {});
+  response = { itemInfoList: [] };
+  assert.deepEqual(await adapter.listItemsPage('list/1', 25, 'private-token'), { items: [] });
+  assert.deepEqual(JSON.parse(calls[1]!.flags.data!), { nextToken: 'private-token' });
+  const before = calls.length;
+  for (const [list, limit, token] of [['', 1, undefined], ['..', 1, undefined], ['list', 0, undefined],
+    ['list', 101, undefined], ['list', 1, ''], ['list', 1, 'x'.repeat(2049)]] as const) {
+    await assert.rejects(adapter.listItemsPage(list, limit, token), { message: 'Alexa read failed' });
+  }
+  assert.equal(calls.length, before);
+  for (response of [null, {}, { itemInfoList: 'bad' }, { itemInfoList: [], nextToken: 1 },
+    { itemInfoList: [], nextToken: '' }, { itemInfoList: [], nextToken: 'x'.repeat(2049) },
+    { itemInfoList: Array.from({ length: 26 }, () => ({})) }]) {
+    await assert.rejects(adapter.listItemsPage('list', 25), { message: 'Alexa read failed' });
+  }
+  failure = new Error('private upstream token and list content');
+  await assert.rejects(adapter.listItemsPage('list', 25), { message: 'Alexa read failed' });
 });
 
 test('live port forwards transport diagnostics through the pinned Alexa adapter for writes and reads', async () => {

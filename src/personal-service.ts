@@ -1,4 +1,4 @@
-import { createHmac } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
 import type { AlexaPort } from './ports.js';
 import type { SqliteJournal, OperationContext } from './sqlite-journal.js';
 import { hashArguments, type JournalRecord } from './journal.js';
@@ -106,6 +106,21 @@ const timestamp = (value: unknown): string | undefined =>
 const metadata = (now: Date, limit: number, truncated: boolean) => ({
   fetchedAt: now.toISOString(), cached: false as const, limit, truncated,
 });
+interface ItemCursor {
+  principal: string;
+  client: string;
+  listId: string;
+  token: string;
+  expiresAt: number;
+  pages: number;
+  itemIds: Set<string>;
+  tokens: Set<string>;
+}
+const itemPageLimit = 10;
+const itemLookupLimit = 1000;
+const itemCursorLifetimeMs = 5 * 60_000;
+const maxItemCursors = 256;
+
 function managedList(item: Record<string, unknown>) {
   if (!safeReference(item.listId) || typeof item.listName !== 'string' || !validText(item.listName, 200)) return undefined;
   return { id: item.listId, name: item.listName,
@@ -121,6 +136,8 @@ function managedItem(item: Record<string, unknown>) {
 
 export class PersonalService {
   onApprovalRequested?: () => void;
+  private readonly itemCursors = new Map<string, ItemCursor>();
+  private itemCursorExpiry: NodeJS.Timeout | undefined;
 
   constructor(
     private readonly adapter: AlexaPort,
@@ -310,6 +327,84 @@ export class PersonalService {
     const item = (await this.itemsOf(listId)).find((candidate) => candidate.itemId === itemId);
     if (!item) throw new Error('Item unavailable within lookup bound');
     return { fetchedAt: this.now().toISOString(), cached: false, lookupLimit: 100, item: managedItem(item)! };
+  }
+
+  private async managedItemPage(listId: string, limit: number, token: string | undefined, itemIds: Set<string>, tokens: Set<string>) {
+    let page: { items: unknown[]; nextToken?: string };
+    try { page = await this.adapter.listItemsPage(listId, limit, token); }
+    catch { throw new Error('Items unavailable'); }
+    if (!record(page) || !Array.isArray(page.items) || page.items.length > limit
+      || (page.nextToken !== undefined && (typeof page.nextToken !== 'string' || page.nextToken.length === 0 || page.nextToken.length > 2048))
+      || page.items.some((item) => !record(item) || !managedItem(item))) throw new Error('Items unavailable');
+    const items = page.items as Record<string, unknown>[];
+    for (const item of items) {
+      const id = item.itemId as string;
+      if (itemIds.has(id)) throw new Error('Ambiguous items');
+      itemIds.add(id);
+    }
+    if (page.nextToken !== undefined) {
+      if (tokens.has(page.nextToken)) throw new Error('Items unavailable');
+      tokens.add(page.nextToken);
+    }
+    return { items, nextToken: page.nextToken };
+  }
+
+  private scheduleItemCursorExpiry(): void {
+    if (this.itemCursorExpiry || this.itemCursors.size === 0) return;
+    const expiresAt = Math.min(...[...this.itemCursors.values()].map((state) => state.expiresAt));
+    this.itemCursorExpiry = setTimeout(() => {
+      this.itemCursorExpiry = undefined;
+      const time = this.now().getTime();
+      for (const [id, state] of this.itemCursors) if (state.expiresAt <= time) this.itemCursors.delete(id);
+      this.scheduleItemCursorExpiry();
+    }, Math.max(1, expiresAt - this.now().getTime()));
+    this.itemCursorExpiry.unref();
+  }
+
+  async managementItemsPage(context: { principal: string; client: string }, listId: string, limit = 50, cursor?: string) {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100 || !context.principal || !context.client) throw new Error('Items unavailable');
+    let previous: ItemCursor | undefined;
+    if (cursor !== undefined) {
+      if (!/^[A-Za-z0-9_-]{43}$/.test(cursor)) throw new Error('Items unavailable');
+      previous = this.itemCursors.get(cursor);
+      if (!previous || previous.expiresAt <= this.now().getTime() || previous.principal !== context.principal
+        || previous.client !== context.client || previous.listId !== listId) throw new Error('Items unavailable');
+    }
+    await this.selectedList(listId);
+    const itemIds = new Set(previous?.itemIds);
+    const tokens = new Set(previous?.tokens);
+    const page = await this.managedItemPage(listId, limit, previous?.token, itemIds, tokens);
+    const pages = (previous?.pages ?? 0) + 1;
+    let nextCursor: string | undefined;
+    if (page.nextToken && pages < itemPageLimit && itemIds.size < itemLookupLimit) {
+      const time = this.now().getTime();
+      for (const [id, state] of this.itemCursors) if (state.expiresAt <= time) this.itemCursors.delete(id);
+      while (this.itemCursors.size >= maxItemCursors) this.itemCursors.delete(this.itemCursors.keys().next().value!);
+      nextCursor = randomBytes(32).toString('base64url');
+      const state = { principal: context.principal, client: context.client, listId, token: page.nextToken,
+        expiresAt: previous?.expiresAt ?? time + itemCursorLifetimeMs, pages, itemIds, tokens };
+      this.itemCursors.set(nextCursor, state);
+      this.scheduleItemCursorExpiry();
+    }
+    return { ...metadata(this.now(), limit, page.nextToken !== undefined), lookupLimit: itemLookupLimit,
+      items: page.items.map((item) => managedItem(item)!), ...(nextCursor ? { nextCursor } : {}),
+      ...(page.nextToken && !nextCursor ? { incomplete: true as const } : {}) };
+  }
+
+  async managementItemPaginated(listId: string, itemId: string) {
+    if (!validId(itemId)) throw new Error('Invalid reference');
+    await this.selectedList(listId);
+    const itemIds = new Set<string>();
+    const tokens = new Set<string>();
+    let token: string | undefined;
+    for (let pages = 0; pages < itemPageLimit; pages++) {
+      const page = await this.managedItemPage(listId, 100, token, itemIds, tokens);
+      const item = page.items.find((candidate) => candidate.itemId === itemId);
+      if (item) return { fetchedAt: this.now().toISOString(), cached: false as const, lookupLimit: itemLookupLimit, item: managedItem(item)! };
+      if (!page.nextToken) break;
+      token = page.nextToken;
+    }
+    throw new Error('Item unavailable within lookup bound; lookup incomplete');
   }
 
   private async prepare(command: PersonalCommand): Promise<Prepared | undefined> {

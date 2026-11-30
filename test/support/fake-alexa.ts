@@ -50,6 +50,15 @@ export class FakeAlexa implements AlexaPort {
   async discover() { this.record('discover', []); return {}; }
   async lists() { this.record('lists', []); return this.options.lists ?? []; }
   async listItems(listId: string, limit: number) { this.record('listItems', [listId, limit]); return this.options.listItems?.[listId] ?? []; }
+  async listItemsPage(listId: string, limit: number, nextToken?: string): Promise<{ items: unknown[]; nextToken?: string }> {
+    this.record('listItemsPage', [listId, limit, nextToken]);
+    const items = this.options.listItems?.[listId] ?? [];
+    if (!Array.isArray(items)) throw new Error('Invalid items');
+    const offset = nextToken === undefined ? 0 : Number(nextToken);
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset > items.length) throw new Error('Invalid token');
+    return { items: items.slice(offset, offset + limit),
+      ...(offset + limit < items.length ? { nextToken: String(offset + limit) } : {}) };
+  }
   async reminders() { this.record('reminders', []); return this.options.reminders ?? { notifications: [] }; }
   controlDevice(id: string, parameters: unknown[]) { return this.write('controlDevice', [id, parameters]); }
   runRoutine(device: string, routine: object) { return this.write('runRoutine', [device, routine]); }

@@ -563,6 +563,123 @@ test('management reads preserve exact identity, bounded subsets and unknown item
   } finally { journal.close(); }
 });
 
+test('paginated list reads bind opaque cursors to owner, connection and list and reject expired or tampered cursors', async () => {
+  const journal = new SqliteJournal(':memory:');
+  let time = Date.parse('2026-01-01T00:00:00Z');
+  const alexa = new FakeAlexa({ lists: [{ listId: 'list-1', listName: 'Synthetic list' }, { listId: 'list-2', listName: 'Other list' }] });
+  const calls: Array<string | undefined> = [];
+  Object.assign(alexa, { listItemsPage: async (_id: string, _limit: number, token?: string) => {
+    calls.push(token);
+    return token === undefined
+      ? { items: [{ itemId: 'item-1', itemName: 'First' }], nextToken: 'private-upstream-token' }
+      : { items: [{ itemId: 'item-2', itemName: 'Second' }] };
+  } });
+  const service = makeService(alexa, journal, () => new Date(time));
+  try {
+    const first = await service.managementItemsPage(owner, 'list-1', 1);
+    assert.equal(first.items[0]?.id, 'item-1');
+    assert.equal(first.truncated, true);
+    assert.ok(first.nextCursor);
+    assert.doesNotMatch(first.nextCursor, /private-upstream-token|list-1|owner|test/);
+    for (const [context, list, cursor] of [
+      [{ principal: 'other', client: 'test' }, 'list-1', first.nextCursor],
+      [{ principal: 'owner', client: 'other' }, 'list-1', first.nextCursor],
+      [owner, 'list-2', first.nextCursor],
+      [owner, 'list-1', `${first.nextCursor}x`],
+    ] as const) {
+      await assert.rejects(service.managementItemsPage(context, list, 1, cursor));
+    }
+    assert.equal(calls.length, 1);
+    const second = await service.managementItemsPage(owner, 'list-1', 1, first.nextCursor);
+    assert.equal(second.items[0]?.id, 'item-2');
+    assert.equal(second.truncated, false);
+    assert.equal(second.nextCursor, undefined);
+    assert.deepEqual(calls, [undefined, 'private-upstream-token']);
+    time += 6 * 60_000;
+    await assert.rejects(service.managementItemsPage(owner, 'list-1', 1, first.nextCursor));
+  } finally { journal.close(); }
+});
+
+test('paginated lookups reject repeated tokens, duplicate items and incomplete bounded scans', async () => {
+  const journal = new SqliteJournal(':memory:');
+  const alexa = new FakeAlexa({ lists: [{ listId: 'list-1', listName: 'Synthetic list' }] });
+  let mode: 'pages' | 'duplicate' | 'cycle' | 'bound' | 'fault' = 'pages';
+  let calls = 0;
+  Object.assign(alexa, { listItemsPage: async (_id: string, _limit: number, token?: string) => {
+    calls++;
+    if (mode === 'fault') throw new Error('private upstream token');
+    if (mode === 'bound') return { items: Array.from({ length: 100 }, (_, i) =>
+      ({ itemId: `item-${calls}-${i}`, itemName: 'Synthetic' })), nextToken: `token-${calls}` };
+    if (token === undefined) return { items: [{ itemId: 'item-1', itemName: 'First' }], nextToken: 'token-one' };
+    if (mode === 'cycle') return { items: [{ itemId: 'item-2', itemName: 'Second' }], nextToken: 'token-one' };
+    return { items: [{ itemId: mode === 'duplicate' ? 'item-1' : 'item-2', itemName: 'Second' }] };
+  } });
+  const service = makeService(alexa, journal);
+  try {
+    assert.equal((await service.managementItemPaginated('list-1', 'item-2')).item.id, 'item-2');
+    assert.equal(calls, 2);
+    for (mode of ['cycle', 'duplicate', 'fault'] as const) {
+      calls = 0;
+      await assert.rejects(service.managementItemPaginated('list-1', 'item-missing'));
+    }
+    mode = 'bound';
+    calls = 0;
+    await assert.rejects(service.managementItemPaginated('list-1', 'item-missing'), /incomplete|bound/i);
+    assert.equal(calls, 10);
+    assert.equal(alexa.writes.length, 0);
+  } finally { journal.close(); }
+});
+
+test('continuations fail closed on changed duplicate identities, repeated tokens and malformed pages', async () => {
+  const journal = new SqliteJournal(':memory:');
+  const alexa = new FakeAlexa({ lists: [{ listId: 'list-1', listName: 'Synthetic list' }] });
+  let response: unknown = { items: [{ itemId: 'item-1', itemName: 'First' }], nextToken: 'private-token' };
+  Object.assign(alexa, { listItemsPage: async () => response });
+  const service = makeService(alexa, journal);
+  try {
+    const first = await service.managementItemsPage(owner, 'list-1', 1);
+    assert.ok(first.nextCursor);
+    for (response of [
+      { items: [{ itemId: 'item-1', itemName: 'Changed' }] },
+      { items: [{ itemId: 'item-2', itemName: 'Second' }], nextToken: 'private-token' },
+      { items: [{ itemId: 'item-2' }] },
+      { items: [], nextToken: '' },
+      { items: 'private-token' },
+    ]) {
+      await assert.rejects(service.managementItemsPage(owner, 'list-1', 1, first.nextCursor),
+        (error: Error) => !error.message.includes('private-token'));
+    }
+    response = { items: [{ itemId: 'item-3', itemName: 'New' }] };
+    const changed = await service.managementItemsPage(owner, 'list-1', 1, first.nextCursor);
+    assert.equal(changed.items[0]?.id, 'item-3');
+    assert.equal(changed.truncated, false);
+    assert.equal('snapshot' in changed, false);
+  } finally { journal.close(); }
+});
+
+test('enumeration stops honestly at ten pages and mutation resolution remains first-100 only', async () => {
+  const journal = new SqliteJournal(':memory:');
+  const items = Array.from({ length: 101 }, (_, i) => ({ itemId: `item-${i}`, itemName: 'Synthetic', version: 1 }));
+  const alexa = new FakeAlexa({ lists: [{ listId: 'list-1', listName: 'Synthetic list' }], listItems: { 'list-1': items } });
+  Object.assign(alexa, { listItems: async (_id: string, limit: number) => items.slice(0, limit) });
+  const service = makeService(alexa, journal);
+  try {
+    let cursor: string | undefined;
+    for (let i = 0; i < 10; i++) {
+      const page = await service.managementItemsPage(owner, 'list-1', 1, cursor);
+      assert.equal(page.items[0]?.id, `item-${i}`);
+      if (i < 9) assert.ok(page.nextCursor);
+      else { assert.equal(page.nextCursor, undefined); assert.equal(page.truncated, true); assert.equal(page.incomplete, true); }
+      cursor = page.nextCursor;
+    }
+    assert.equal((await service.managementItemPaginated('list-1', 'item-100')).item.id, 'item-100');
+    const reply = await service.execute(owner, { kind: 'delete-item', listId: 'list-1', itemId: 'item-100' });
+    assert.notEqual(reply.status, 'accepted');
+    assert.equal(alexa.writes.length, 0);
+    assert.equal(service.pendingOwnerReviews(owner.principal).length, 0);
+  } finally { journal.close(); }
+});
+
 test('notification management filters type and device, validates timing and rejects duplicate IDs', async () => {
   const journal = new SqliteJournal(':memory:');
   const notification = { id: 'r1', type: 'Reminder', status: 'ON', deviceSerialNumber: 'echo-1', deviceType: 'type-1',

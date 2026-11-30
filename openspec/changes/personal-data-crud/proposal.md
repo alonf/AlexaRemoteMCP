@@ -8,6 +8,7 @@ The owner needs complete Alexa timer, reminder and list management through MCP r
 
 - Provide typed create, read, update and delete operations for timers, reminders, list containers and list items, including stopping or cancelling active timers and reminders where Alexa supports the requested action.
 - Provide bounded, authorized enumeration and exact-resource reads for existing timers, reminders, lists and items; preserve existing read-tool compatibility and permitted Echo targeting.
+- Add experimental paginated list-item management reads and bounded exact-item lookup beyond the current first-100 limit, without changing legacy reads or mutation lookup bounds.
 - Add bounded, validated named-timer support only through a constrained, evidence-backed command format; never expose arbitrary Alexa commands.
 - Investigate and validate missing or ambiguous Alexa consumer API operations; report unsupported or unverified operations honestly rather than simulating success or silently substituting another resource type.
 - Require explicit opt-in, mutate authorization, exact-operation owner approval, durable operation recording and no unsafe automatic retries for writes.
