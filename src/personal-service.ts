@@ -297,6 +297,35 @@ export class PersonalService {
     return { fetchedAt: this.now().toISOString(), cached: false as const, versionShape: found[0].versionShape };
   }
 
+  async listInventoryDiagnostic() {
+    let body: unknown;
+    try { body = await this.adapter.lists(); }
+    catch { return { fetchedAt: this.now().toISOString(), cached: false as const, source: 'unavailable' as const }; }
+    const metadata = { fetchedAt: this.now().toISOString(), cached: false as const };
+    if (!Array.isArray(body)) return { ...metadata, source: 'not_array' as const };
+    if (body.length > 5000) return { ...metadata, source: 'too_large' as const };
+    const counts = { total: body.length, nonObject: 0, invalidListId: 0, invalidListName: 0, alternateId: 0, alternateName: 0, duplicateListId: 0 };
+    const ids = new Set<string>();
+    for (const item of body) {
+      if (!record(item)) { counts.nonObject++; continue; }
+      if (!safeReference(item.listId)) {
+        counts.invalidListId++;
+        if (safeReference(item.id)) counts.alternateId++;
+      } else {
+        if (ids.has(item.listId)) counts.duplicateListId++;
+        ids.add(item.listId);
+      }
+      if (typeof item.listName !== 'string' || !validText(item.listName, 200)) {
+        counts.invalidListName++;
+        if ((typeof item.name === 'string' && validText(item.name, 200))
+          || (typeof item.listType === 'string' && validText(item.listType, 200))) counts.alternateName++;
+      }
+    }
+    const validation = counts.nonObject || counts.invalidListId || counts.invalidListName
+      ? 'invalid_entries' : counts.duplicateListId ? 'duplicate_ids' : 'valid';
+    return { ...metadata, source: 'array' as const, validation, counts };
+  }
+
   private async listInventory(): Promise<Record<string, unknown>[]> {
     const body = await this.adapter.lists();
     if (!Array.isArray(body) || body.length > 5000 || body.some((item) => !record(item) || !managedList(item))) {

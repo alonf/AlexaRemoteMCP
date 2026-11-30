@@ -124,8 +124,9 @@ Client/provider confirmation may still be required, and accepted is not verified
   `list_managed_lists`, `get_list`, `get_managed_list_items` and `get_list_item`; these require
   permitted reads and an authenticated principal, not write opt-in or mutate scope. Outputs
   include validated optional versions/status/timing, freshness and explicit lookup bounds.
-  The local experimental list-item pagination revision is not yet deployed or live-verified;
-  its cursor, bounds and limitations are documented in the personal-data capability matrix.
+  Experimental list-item pagination is deployed but not live-verified: the owner reported
+  `INVALID_ARGUMENT` from both management list-item tools in ChatGPT, while the legacy read
+  succeeded. Its cursor, bounds and limitations are documented in the personal-data capability matrix.
 - `LISTS_REMINDERS_WRITE=on` (default off) additionally requires `personal=approve` in
   `ACTION_POLICY` and the mutate scope. The revision uses the home-device-style signed
   native MCP approval contract when negotiated. `PERSONAL_CHAT_CONFIRMATION=on` independently

@@ -314,6 +314,8 @@ function buildMcpServer(options: HttpServerOptions, approval: ApprovalInput): Mc
       { deviceId, id }, (input) => personal.notification(String(input.deviceId), String(input.id), 'Reminder'));
     registerRead('inspect_reminder_version', 'Inspect only the shape of the version field on one exact reminder. Returns no version value or reminder content; does not inspect HTTP headers or establish conditional-write support.',
       { deviceId, id }, (input) => personal.reminderVersionDiagnostic(String(input.deviceId), String(input.id)));
+    registerRead('inspect_list_inventory', 'Read list inventory and report only aggregate validation shapes and counts; returns no list names, IDs or contents.',
+      {}, () => personal.listInventoryDiagnostic());
     registerRead('list_managed_lists', 'Read bounded list inventory with available type/version metadata. Existing list_lists remains unchanged.',
       { limit }, (input) => personal.managementLists(typeof input.limit === 'number' ? input.limit : 50));
     registerRead('get_list', 'Read one Alexa list by exact ID, with available management metadata.',

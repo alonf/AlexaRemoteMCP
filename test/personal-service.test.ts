@@ -563,6 +563,48 @@ test('management reads preserve exact identity, bounded subsets and unknown item
   } finally { journal.close(); }
 });
 
+test('list inventory diagnostic reports bounded validation shapes without private values', async () => {
+  const journal = new SqliteJournal(':memory:');
+  const alexa = new FakeAlexa();
+  let response: unknown = [
+    { listId: 'private-id', listName: 'private-name', customerId: 'private-customer' },
+    { listId: 'private-id', listName: 'other-private-name' },
+    { id: 'alternate-private-id', name: 'alternate-private-name' },
+    { listId: '', listName: '\u0001private-name' },
+    null,
+  ];
+  Object.assign(alexa, { lists: async () => response });
+  const service = makeService(alexa, journal, () => new Date('2026-01-01T00:00:00Z'));
+  try {
+    const result = await service.listInventoryDiagnostic();
+    assert.deepEqual(result, {
+      fetchedAt: '2026-01-01T00:00:00.000Z', cached: false, source: 'array', validation: 'invalid_entries',
+      counts: { total: 5, nonObject: 1, invalidListId: 2, invalidListName: 2, alternateId: 1, alternateName: 1, duplicateListId: 1 },
+    });
+    assert.doesNotMatch(JSON.stringify(result), /private/);
+    await assert.rejects(service.managementLists(), /unavailable/);
+    response = [{ listId: 'private-id', listName: 'private-name' }, { listId: 'private-id', listName: 'other-private-name' }];
+    const duplicate = await service.listInventoryDiagnostic();
+    assert.ok(duplicate.source === 'array');
+    assert.equal(duplicate.validation, 'duplicate_ids');
+    await assert.rejects(service.managementLists(), /Ambiguous/);
+    response = [{ listId: 'private-id', listName: 'private-name' }];
+    const valid = await service.listInventoryDiagnostic();
+    assert.ok(valid.source === 'array');
+    assert.equal(valid.validation, 'valid');
+    assert.equal((await service.managementLists()).lists.length, 1);
+    response = { private: 'do-not-return' };
+    assert.equal((await service.listInventoryDiagnostic()).source, 'not_array');
+    response = Array.from({ length: 5001 }, () => ({ listId: 'private-id', listName: 'private-name' }));
+    assert.equal((await service.listInventoryDiagnostic()).source, 'too_large');
+    Object.assign(alexa, { lists: async () => { throw new Error('private-upstream-error'); } });
+    const failure = await service.listInventoryDiagnostic();
+    assert.equal(failure.source, 'unavailable');
+    assert.doesNotMatch(JSON.stringify(failure), /private/);
+    assert.equal(alexa.writes.length, 0);
+  } finally { journal.close(); }
+});
+
 test('paginated list reads bind opaque cursors to owner, connection and list and reject expired or tampered cursors', async () => {
   const journal = new SqliteJournal(':memory:');
   let time = Date.parse('2026-01-01T00:00:00Z');

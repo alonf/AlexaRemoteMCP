@@ -240,6 +240,37 @@ test('reminder version diagnostic is read-only, scoped, and returns no personal 
   } finally { await service.stop(); }
 });
 
+test('list inventory diagnostic is read-only, scoped and returns only aggregate shapes', async () => {
+  const off = await serve(false);
+  try {
+    const tools = (await off.rpc('owner', 'tools/list', {})).result?.tools?.map((t) => t.name) ?? [];
+    assert.equal(tools.includes('inspect_list_inventory'), false);
+  } finally { await off.stop(); }
+  const service = await serve(true);
+  let reads = 0;
+  Object.assign(service.adapter, { lists: async () => {
+    reads++;
+    return [
+      { listId: 'private-list-id', listName: 'private-list-name', customerId: 'private-customer' },
+      { id: 'private-alternate-id', name: 'private-alternate-name' },
+    ];
+  } });
+  try {
+    const args = { name: 'inspect_list_inventory', arguments: {} };
+    const denied = await service.rpc('noread', 'tools/call', args);
+    assert.equal(denied.result?.isError, true);
+    assert.equal(reads, 0);
+    const result = await service.rpc('owner', 'tools/call', args);
+    const data = JSON.parse(result.result?.content?.[0]?.text ?? '{}');
+    assert.equal(data.validation, 'invalid_entries');
+    assert.equal(data.counts.alternateId, 1);
+    assert.equal(data.counts.alternateName, 1);
+    assert.doesNotMatch(JSON.stringify(result), /private-/);
+    assert.equal(reads, 1);
+    assert.equal(service.adapter.writes.length, 0);
+  } finally { await service.stop(); }
+});
+
 test('MCP list continuation is private, scope-bound and leaves the legacy read unchanged', async () => {
   const service = await serve(true);
   Object.assign(service.adapter, { listItemsPage: async (_id: string, _limit: number, token?: string) =>
