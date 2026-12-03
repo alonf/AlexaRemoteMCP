@@ -6,7 +6,7 @@ import { DeliveryError, type Delivery } from './events/delivery.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
 import { type CatalogService, MAX_CHANGES } from './catalog-service.js';
-import { PERMISSION_GROUPS } from './catalog.js';
+import { PERMISSION_GROUPS, type Catalog } from './catalog.js';
 import { findDevices, listDevices, MAX_FIND_TERMS, MAX_STATE_IDS, readStates } from './inventory.js';
 import type { ApprovalInput } from './approval-gate.js';
 import type { DeviceCommand, MutationService } from './mutation-service.js';
@@ -15,6 +15,12 @@ import type { AlexaPort } from './ports.js';
 import type { PersonalCommand, PersonalService } from './personal-service.js';
 import type { SessionHealth } from './session-manager.js';
 import { MAX_SPEECH_CHARS, type SpeechService } from './speech-service.js';
+import type { ScheduledAnnouncementService } from './scheduled-announcement-service.js';
+import type { AllEchoAnnouncementService } from './all-echo-announcement-service.js';
+import type { StandingGrantAdmin } from './standing-grant-admin.js';
+import type { StandingGrantStore } from './standing-grant-store.js';
+import { ownerInventory } from './owner-inventory.js';
+import type { ManagementService } from './management-service.js';
 import { summarizeListItems, summarizeLists, summarizeReminders } from './lists-reminders.js';
 
 export const MCP_PATH = '/mcp';
@@ -41,6 +47,10 @@ export interface HttpServerOptions {
   pendingApprovals?: (principal: string, now: Date) => Array<{ operation: string; requestedSecondsAgo: number; expiresInSeconds: number }>;
   // Speaks short texts on allowed Echo devices. Omitted means speech is off.
   speech?: SpeechService;
+  scheduledAnnouncements?: ScheduledAnnouncementService;
+  allEchoAnnouncements?: AllEchoAnnouncementService;
+  management?: { grants: StandingGrantStore; admin: StandingGrantAdmin; catalog: CatalogService; service: ManagementService };
+  ownerManagedSettings?: boolean;
   // Enables the read-only list and reminder tools (personal data, so opt-in).
   personalReads?: boolean;
   personal?: PersonalService;
@@ -153,6 +163,199 @@ function buildMcpServer(options: HttpServerOptions, approval: ApprovalInput): Mc
     isError: true,
     content: [{ type: 'text' as const, text: JSON.stringify({ status: 'rejected', reason: 'missing_scope' }) }],
   });
+  const clientCatalog = (): Catalog | undefined => {
+    const catalog = options.catalog?.read();
+    return catalog && new Map([...catalog].map(([id, entry]) => {
+      const { room, floor, ...visible } = entry;
+      void room;
+      void floor;
+      return [id, visible];
+    }));
+  };
+
+  if (options.management) {
+    const management = options.management;
+    server.registerTool('get_management_settings', {
+      description: 'Read owner management settings, including devices, connections and existing grants. The owner must separately enable View management settings for this verified connection. This permission never allows edits.',
+    }, async (extra) => {
+      const principal = extra.authInfo?.extra?.principal;
+      const client = extra.authInfo?.clientId;
+      if (!hasScope(extra.authInfo, 'read') || typeof principal !== 'string' || !client) return denied();
+      try {
+        if (!management.grants.canViewManagement(principal, client)) return denied();
+        const revision = management.grants.policyRevision(principal, client, 'management-view');
+        const [inventory, scope, speechPermissions] = await Promise.all([
+          ownerInventory({ adapter: options.adapter, sessionHealth: options.sessionHealth, catalog: management.catalog,
+            ...(options.personal ? { personal: options.personal } : {}) }),
+          management.admin.scope(principal),
+          management.admin.allSpeechPermissions(principal),
+        ]);
+        if (!management.grants.canViewManagement(principal, client)
+          || management.grants.policyRevision(principal, client, 'management-view') !== revision) return denied();
+        return asText({ inventory, ...scope, ...management.admin.list(principal), speechPermissions });
+      } catch {
+        return { isError: true, ...asText({ status: 'not_dispatched' }) };
+      }
+    });
+    server.registerTool('get_effective_permissions', {
+      description: 'Read the same per-device speech, volume, urgent, reminder, timer and scheduled-announcement settings and effective reasons shown in the owner console for one verified connection. The owner must enable View management settings.',
+      inputSchema: { client: z.string().min(1).max(256) },
+    }, async ({ client: subject }, extra) => {
+      const principal = extra.authInfo?.extra?.principal;
+      const client = extra.authInfo?.clientId;
+      if (!hasScope(extra.authInfo, 'read') || typeof principal !== 'string' || !client) return denied();
+      try {
+        if (!management.grants.canViewManagement(principal, client)) return denied();
+        const revision = management.grants.policyRevision(principal, client, 'management-view');
+        const result = await management.admin.permissionMatrix(principal, subject);
+        if (!management.grants.canViewManagement(principal, client)
+          || management.grants.policyRevision(principal, client, 'management-view') !== revision) return denied();
+        return asText(result);
+      } catch { return { isError: true, ...asText({ status: 'not_dispatched' }) }; }
+    });
+    server.registerTool('update_managed_device_metadata', {
+      description: 'Update only room, floor or description on a cataloged device within the owner-delegated metadata scope. This cannot change device permissions. Use an operationKey unique to this exact request; a retry will not repeat a change.',
+      inputSchema: {
+        target: z.string().min(1).max(256),
+        patch: z.object({ room: z.string().max(100).optional(), floor: z.string().max(100).optional(),
+          description: z.string().max(300).optional() }).strict(),
+        operationKey: z.string().min(8).max(128),
+      },
+    }, async (input, extra) => {
+      const principal = extra.authInfo?.extra?.principal;
+      const client = extra.authInfo?.clientId;
+      if (!hasScope(extra.authInfo, 'mutate') || typeof principal !== 'string' || !client) return denied();
+      try {
+        const reply = await management.service.editMetadata({ principal, client, operationKey: input.operationKey },
+          { target: input.target, patch: input.patch });
+        return { ...(['rejected', 'key_conflict', 'not_dispatched'].includes(reply.status) ? { isError: true } : {}), ...asText(reply) };
+      } catch {
+        return { isError: true, ...asText({ status: 'not_dispatched' }) };
+      }
+    });
+    server.registerTool('request_catalog_settings_change', {
+      description: 'Request an exact catalog change, including device restrictions and group rules, for the owner to review in the bridge. Only the owner can approve it; retry the identical request with the same operationKey after approval. Changes to the catalog since the review prevent the edit. A retry never replays an uncertain edit.',
+      inputSchema: {
+        set: z.record(z.string().min(1).max(256), z.unknown()).optional(),
+        remove: z.array(z.string().min(1).max(256)).max(MAX_CHANGES).optional(),
+        operationKey: z.string().min(8).max(128),
+      },
+    }, async (input, extra) => {
+      const principal = extra.authInfo?.extra?.principal;
+      const client = extra.authInfo?.clientId;
+      if (!hasScope(extra.authInfo, 'mutate') || typeof principal !== 'string' || !client) return denied();
+      try {
+        const reply = await management.service.requestOwnerChange(
+          { principal, client, operationKey: input.operationKey },
+          { ...(input.set ? { set: input.set } : {}), ...(input.remove ? { remove: input.remove } : {}) },
+        );
+        return { ...(['rejected', 'key_conflict', 'not_dispatched'].includes(reply.status) ? { isError: true } : {}), ...asText(reply) };
+      } catch { return { isError: true, ...asText({ status: 'not_dispatched' }) }; }
+    });
+    server.registerTool('request_speech_permission_change', {
+      description: 'Change one connection and speaker speech permission within an owner-delegated scope, or request exact owner approval. Self-grants always need owner approval. Retry the identical request with the same operationKey; uncertain edits are never replayed.',
+      inputSchema: {
+        client: z.string().min(1).max(256), target: z.string().min(1).max(256),
+        action: z.enum(['announce', 'volume', 'urgent']), mode: z.enum(['inherit', 'allow', 'ask', 'off']),
+        revision: z.number().int().min(0), operationKey: z.string().min(8).max(128),
+      },
+    }, async (input, extra) => {
+      const principal = extra.authInfo?.extra?.principal;
+      const client = extra.authInfo?.clientId;
+      if (!hasScope(extra.authInfo, 'mutate') || typeof principal !== 'string' || !client) return denied();
+      try {
+        const reply = await management.service.requestSpeechPermissionChange(
+          { principal, client, operationKey: input.operationKey },
+          { client: input.client, target: input.target, action: input.action, mode: input.mode, revision: input.revision },
+        );
+        return { ...(['rejected', 'key_conflict', 'not_dispatched'].includes(reply.status) ? { isError: true } : {}), ...asText(reply) };
+      } catch { return { isError: true, ...asText({ status: 'not_dispatched' }) }; }
+    });
+    server.registerTool('request_target_grant_change', {
+      description: 'Add or remove one target from a connection’s reminder/timer or scheduled-announcement standing grant within an owner-delegated scope, or request exact owner approval. Existing targets and recurrence are preserved. Retry the identical request with the same operationKey.',
+      inputSchema: {
+        client: z.string().min(1).max(256), target: z.string().min(1).max(256),
+        policy: z.enum(['echo-notifications', 'scheduled-announcements']), allowed: z.boolean(),
+        revision: z.number().int().min(0), operationKey: z.string().min(8).max(128),
+      },
+    }, async (input, extra) => {
+      const principal = extra.authInfo?.extra?.principal;
+      const client = extra.authInfo?.clientId;
+      if (!hasScope(extra.authInfo, 'mutate') || typeof principal !== 'string' || !client) return denied();
+      try {
+        const reply = await management.service.requestTargetGrantChange({ principal, client, operationKey: input.operationKey },
+          { client: input.client, target: input.target, policy: input.policy, allowed: input.allowed, revision: input.revision });
+        return { ...(['rejected', 'key_conflict', 'not_dispatched'].includes(reply.status) ? { isError: true } : {}), ...asText(reply) };
+      } catch { return { isError: true, ...asText({ status: 'not_dispatched' }) }; }
+    });
+    server.registerTool('request_task_override_change', {
+      description: 'Change one reminder or timer override on one Echo and connection within an owner-delegated scope, or request exact owner approval. Allow never creates a standing grant. Retry the identical request with the same operationKey.',
+      inputSchema: {
+        client: z.string().min(1).max(256), target: z.string().min(1).max(256),
+        task: z.enum(['create-reminder', 'create-timer']), override: z.enum(['inherit', 'allow', 'ask', 'deny']),
+        revision: z.number().int().min(0), operationKey: z.string().min(8).max(128),
+      },
+    }, async (input, extra) => {
+      const principal = extra.authInfo?.extra?.principal;
+      const client = extra.authInfo?.clientId;
+      if (!hasScope(extra.authInfo, 'mutate') || typeof principal !== 'string' || !client) return denied();
+      try {
+        const reply = await management.service.requestTaskOverrideChange({ principal, client, operationKey: input.operationKey },
+          { client: input.client, target: input.target, task: input.task, override: input.override, revision: input.revision });
+        return { ...(['rejected', 'key_conflict', 'not_dispatched'].includes(reply.status) ? { isError: true } : {}), ...asText(reply) };
+      } catch { return { isError: true, ...asText({ status: 'not_dispatched' }) }; }
+    });
+    server.registerTool('request_master_notification_change', {
+      description: 'Request exact owner approval to enable or disable personal notifications globally on one Echo for all connections. This cannot be delegated. Retry the identical request with the same operationKey after owner approval.',
+      inputSchema: {
+        target: z.string().min(1).max(256), masterDisabled: z.boolean(), revision: z.number().int().min(0),
+        operationKey: z.string().min(8).max(128),
+      },
+    }, async (input, extra) => {
+      const principal = extra.authInfo?.extra?.principal;
+      const client = extra.authInfo?.clientId;
+      if (!hasScope(extra.authInfo, 'mutate') || typeof principal !== 'string' || !client) return denied();
+      try {
+        const reply = await management.service.requestMasterDisabledChange({ principal, client, operationKey: input.operationKey },
+          { target: input.target, masterDisabled: input.masterDisabled, revision: input.revision });
+        return { ...(['rejected', 'key_conflict', 'not_dispatched'].includes(reply.status) ? { isError: true } : {}), ...asText(reply) };
+      } catch { return { isError: true, ...asText({ status: 'not_dispatched' }) }; }
+    });
+    server.registerTool('request_policy_grant_change', {
+      description: 'Request exact owner approval for a connection’s complete reminder/timer, list-item or scheduled-announcement grant, including frozen targets and reminder recurrence. All means the current eligible snapshot, not future targets. Use policyRevisions and eligible targets from get_management_settings. Retry the identical request with the same operationKey.',
+      inputSchema: {
+        client: z.string().min(1).max(256), policy: z.enum(['echo-notifications', 'list-items', 'scheduled-announcements']),
+        mode: z.enum(['ask', 'selected', 'all']), targets: z.array(z.string().min(1).max(256)).max(5000),
+        recurring: z.boolean(), revision: z.number().int().min(0), operationKey: z.string().min(8).max(128),
+      },
+    }, async (input, extra) => {
+      const principal = extra.authInfo?.extra?.principal;
+      const client = extra.authInfo?.clientId;
+      if (!hasScope(extra.authInfo, 'mutate') || typeof principal !== 'string' || !client) return denied();
+      try {
+        const reply = await management.service.requestPolicyGrantChange({ principal, client, operationKey: input.operationKey },
+          { client: input.client, policy: input.policy, mode: input.mode, targets: input.targets,
+            recurring: input.recurring, revision: input.revision });
+        return { ...(['rejected', 'key_conflict', 'not_dispatched'].includes(reply.status) ? { isError: true } : {}), ...asText(reply) };
+      } catch { return { isError: true, ...asText({ status: 'not_dispatched' }) }; }
+    });
+    server.registerTool('request_assistant_labels_change', {
+      description: 'Request exact owner approval to change the descriptive assistant labels on one verified connection. Labels do not identify callers or change permissions. Retry with the same operationKey after approval.',
+      inputSchema: {
+        client: z.string().min(1).max(256), labels: z.array(z.string().min(1).max(80)).max(25),
+        revision: z.number().int().min(0), operationKey: z.string().min(8).max(128),
+      },
+    }, async (input, extra) => {
+      const principal = extra.authInfo?.extra?.principal;
+      const client = extra.authInfo?.clientId;
+      if (!hasScope(extra.authInfo, 'mutate') || typeof principal !== 'string' || !client) return denied();
+      try {
+        const reply = await management.service.requestAssistantLabelsChange({ principal, client, operationKey: input.operationKey },
+          { client: input.client, labels: input.labels, revision: input.revision });
+        return { ...(['rejected', 'key_conflict', 'not_dispatched'].includes(reply.status) ? { isError: true } : {}), ...asText(reply) };
+      } catch { return { isError: true, ...asText({ status: 'not_dispatched' }) }; }
+    });
+  }
 
   if (options.readsAllowed !== false) {
     server.registerTool(
@@ -160,7 +363,7 @@ function buildMcpServer(options: HttpServerOptions, approval: ApprovalInput): Mc
       { description: 'List every smart-home device with stable IDs and declared capabilities. Large and slow: to act on one device, use find_device with several hints instead. Read-only.' },
       async (extra) => {
         if (!hasScope(extra.authInfo, 'read')) return denied();
-        return asText(await listDevices(options.adapter, options.sessionHealth(), now(), options.catalog?.read()));
+        return asText(await listDevices(options.adapter, options.sessionHealth(), now(), clientCatalog()));
       },
     );
 
@@ -193,7 +396,7 @@ function buildMcpServer(options: HttpServerOptions, approval: ApprovalInput): Mc
       },
       async ({ terms, limit }, extra) => {
         if (!hasScope(extra.authInfo, 'read')) return denied();
-        return asText(await findDevices(options.adapter, options.sessionHealth(), terms, limit ?? 8, now(), options.catalog?.read()));
+        return asText(await findDevices(options.adapter, options.sessionHealth(), terms, limit ?? 8, now(), clientCatalog()));
       },
     );
 
@@ -205,7 +408,7 @@ function buildMcpServer(options: HttpServerOptions, approval: ApprovalInput): Mc
       },
       async ({ ids }, extra) => {
         if (!hasScope(extra.authInfo, 'read')) return denied();
-        return asText(await readStates(options.adapter, options.sessionHealth(), ids, now(), undefined, options.catalog?.read()));
+        return asText(await readStates(options.adapter, options.sessionHealth(), ids, now(), undefined, clientCatalog()));
       },
     );
   }
@@ -218,14 +421,16 @@ function buildMcpServer(options: HttpServerOptions, approval: ApprovalInput): Mc
         { description: 'Read the owner\'s device catalog: per-device category, permission group, traits and notes. Read-only.' },
         async (extra) => {
           if (!hasScope(extra.authInfo, 'read')) return denied();
-          return asText({ version: 1, groups: PERMISSION_GROUPS, devices: Object.fromEntries([...catalog.read()].filter(([, entry]) => !entry.disabled)) });
+          return asText({ version: 1, groups: PERMISSION_GROUPS, devices: Object.fromEntries([...(clientCatalog() ?? [])].filter(([, entry]) => !entry.disabled)) });
         },
       );
     }
     server.registerTool(
       'update_device_catalog',
       {
-        description: `Add, change or remove device catalog entries (at most ${MAX_CHANGES} per call). Every edit needs the owner's approval before it is saved. Entry: {category, group?, operations?, disabled?, groupKind?, members?, description?}. operations overrides the mode per operation (power_on, power_off, brightness, open, close, stop, step) with allow, approve or deny.`,
+        description: options.ownerManagedSettings || options.management
+          ? 'Unavailable while owner-managed settings are enabled. Ask the owner to change settings in the bridge; delegated metadata edits use update_managed_device_metadata.'
+          : `Add, change or remove device catalog entries (at most ${MAX_CHANGES} per call). Every edit needs the owner's approval before it is saved. Entry: {category, group?, operations?, disabled?, groupKind?, members?, description?}. operations overrides the mode per operation (power_on, power_off, brightness, open, close, stop, step) with allow, approve or deny.`,
         inputSchema: {
           set: z.record(z.string().min(1).max(256), z.unknown()).optional(),
           remove: z.array(z.string().min(1).max(256)).max(MAX_CHANGES).optional(),
@@ -233,6 +438,7 @@ function buildMcpServer(options: HttpServerOptions, approval: ApprovalInput): Mc
       },
       async (input: { set?: Record<string, unknown> | undefined; remove?: string[] | undefined }, extra) => {
         if (!hasScope(extra.authInfo, 'mutate')) return denied();
+        if (options.ownerManagedSettings || options.management) return { isError: true, ...asText({ status: 'rejected', reason: 'owner_management_required' }) };
         const principal = extra.authInfo?.extra?.principal;
         if (typeof principal !== 'string') return denied();
         const reply = await catalog.update(
@@ -460,6 +666,47 @@ function buildMcpServer(options: HttpServerOptions, approval: ApprovalInput): Mc
     unsupportedNotification('stop_timer', 'Report that stopping a sounding timer is unavailable; it will not be deleted, cancelled or paused instead.');
   }
   if (speech) {
+    if (options.allEchoAnnouncements) {
+      const allEcho = options.allEchoAnnouncements;
+      server.registerTool('announce_all_echoes', {
+        description: 'Request one announcement to the exact eligible individual Echo speakers, excluding groups such as Everywhere. Review included and excluded speakers with the owner, who must approve in the bridge. Retry the same text and operationKey after approval. Alexa acceptance is not confirmed playback; uncertain sends are not replayed.',
+        inputSchema: { text: z.string().min(1).max(MAX_SPEECH_CHARS), operationKey: z.string().min(8).max(128) },
+      }, async (input, extra) => {
+        const principal = extra.authInfo?.extra?.principal;
+        if (!hasScope(extra.authInfo, 'mutate') || typeof principal !== 'string' || !extra.authInfo?.clientId) return denied();
+        try {
+          const result = await allEcho.announce({ principal, client: extra.authInfo.clientId, operationKey: input.operationKey }, input.text);
+          return { ...(['rejected', 'key_conflict', 'not_dispatched'].includes(result.status) ? { isError: true } : {}), ...asText(result) };
+        } catch { return { isError: true, ...asText({ status: 'not_dispatched' }) }; }
+      });
+    }
+    if (options.scheduledAnnouncements) {
+      const scheduled = options.scheduledAnnouncements;
+      server.registerTool('schedule_announcement', {
+        description: 'Schedule one ordinary announcement on a named speaker or group, or Everywhere. Supply an ISO timestamp with offset and a unique operationKey. The bridge checks owner approval or the separate scheduled-announcement grant at delivery; accepted is not confirmed playback. Retrying the same key never replays.',
+        inputSchema: {
+          text: z.string().min(1).max(MAX_SPEECH_CHARS),
+          destination: z.string().min(1).max(128),
+          dueAt: z.string().min(1).max(40),
+          operationKey: z.string().min(8).max(128),
+        },
+      }, async (input, extra) => {
+        const principal = extra.authInfo?.extra?.principal;
+        if (!hasScope(extra.authInfo, 'mutate') || typeof principal !== 'string' || !extra.authInfo?.clientId) return denied();
+        try {
+          const result = await scheduled.schedule({ principal, client: extra.authInfo.clientId, operationKey: input.operationKey }, input);
+          return { ...(['rejected', 'key_conflict'].includes(result.status) ? { isError: true } : {}), ...asText(result) };
+        } catch { return { isError: true, ...asText({ status: 'not_dispatched' }) }; }
+      });
+      server.registerTool('get_scheduled_announcement_status', {
+        description: 'Check the outcome of your scheduled announcement by its original operation key. Accepted does not confirm audible playback.',
+        inputSchema: { operationKey: z.string().min(8).max(128) },
+      }, async (input, extra) => {
+        const principal = extra.authInfo?.extra?.principal;
+        if (!hasScope(extra.authInfo, 'mutate') || typeof principal !== 'string' || !extra.authInfo?.clientId) return denied();
+        return asText(scheduled.status({ principal, client: extra.authInfo.clientId, operationKey: input.operationKey }));
+      });
+    }
     const urgentHint = options.urgentReasons?.length
       ? `Only for something time-critical with significant impact. Allowed values: ${options.urgentReasons.join(', ')}. A listed reason sends the message without asking the owner, who is notified. Leave empty otherwise.`
       : 'Not used.';

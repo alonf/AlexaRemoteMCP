@@ -21,10 +21,49 @@ interface PolicyStore {
   setTaskOverride(owner: string, client: string, target: string, task: EchoTask, override: Override, now: Date): void;
   decide(owner: string, client: string, task: Task, target: string, recurring?: boolean): Decision;
   revoke(owner: string, id: string, now: Date): boolean;
+  setAssistantLabels(owner: string, client: string, labels: string[], now: Date): void;
+  assistantLabels(owner: string, client: string): string[];
 }
 
 const key = Buffer.alloc(32, 31);
 const now = new Date('2026-01-01T00:00:00Z');
+
+test('speech permissions are connection and target bound, revision checked and audit atomic', () => {
+  const journal = new SqliteJournal(':memory:');
+  try {
+    const grants = journal.standingGrants(key);
+    const db = Reflect.get(journal, 'db') as DatabaseSync;
+    assert.deepEqual(grants.speechPermission('owner', 'client', 'echo-a', 'announce'), { mode: 'inherit', revision: 0 });
+    grants.setSpeechPermission('owner', 'client', 'echo-a', 'announce', 'allow', 0, now);
+    assert.deepEqual(grants.speechPermission('owner', 'client', 'echo-a', 'announce'), { mode: 'allow', revision: 1 });
+    assert.equal(grants.speechPermission('owner', 'other', 'echo-a', 'announce').mode, 'inherit');
+    assert.equal(grants.speechPermission('owner', 'client', 'echo-b', 'announce').mode, 'inherit');
+    assert.equal(grants.speechPermission('owner', 'client', 'echo-a', 'volume').mode, 'inherit');
+    assert.throws(() => grants.setSpeechPermission('owner', 'client', 'echo-a', 'announce', 'off', 0, now));
+    db.exec(`CREATE TRIGGER fail_speech_audit BEFORE INSERT ON standing_policy_audit BEGIN SELECT RAISE(ABORT, 'audit failure'); END`);
+    assert.throws(() => grants.setSpeechPermission('owner', 'client', 'echo-a', 'announce', 'off', 1, now));
+    assert.deepEqual(grants.speechPermission('owner', 'client', 'echo-a', 'announce'), { mode: 'allow', revision: 1 });
+    const raw = JSON.stringify(db.prepare('SELECT * FROM standing_speech_permissions').all().map((row) => Object.values(row)));
+    assert.doesNotMatch(raw, /echo-a|client|owner|allow/);
+  } finally { journal.close(); }
+});
+
+test('task override revisions prevent stale edits even after the setting returns to inherit', () => {
+  const journal = new SqliteJournal(':memory:');
+  try {
+    const grants = journal.standingGrants(key);
+    grants.setTaskOverride('owner', 'client', 'echo', 'create-timer', 'deny', now, 0);
+    assert.equal(grants.taskOverrideRevision('owner', 'client', 'echo', 'create-timer'), 1);
+    grants.clearTaskOverride('owner', 'client', 'echo', 'create-timer', now, 1);
+    assert.equal(grants.taskOverrideRevision('owner', 'client', 'echo', 'create-timer'), 2);
+    assert.throws(() => grants.setTaskOverride('owner', 'client', 'echo', 'create-timer', 'allow', now, 0));
+    const db = Reflect.get(journal, 'db') as DatabaseSync;
+    db.exec(`CREATE TRIGGER fail_override_audit BEFORE INSERT ON standing_policy_audit BEGIN SELECT RAISE(ABORT, 'audit failure'); END`);
+    assert.throws(() => grants.setTaskOverride('owner', 'client', 'echo', 'create-timer', 'ask', now, 2));
+    assert.equal(grants.taskOverrideRevision('owner', 'client', 'echo', 'create-timer'), 2);
+    assert.equal(grants.taskOverride('owner', 'client', 'echo', 'create-timer'), undefined);
+  } finally { journal.close(); }
+});
 
 function store(journal: SqliteJournal): PolicyStore {
   const factory: unknown = Reflect.get(journal, 'standingGrants');
@@ -175,13 +214,15 @@ test('policy scopes are sealed, persist across restart, and revoked grants stay 
     const list = policy.replaceListGrant('private-owner', 'private-client', { mode: 'selected', targets: ['private-list'] }, now);
     policy.setTaskOverride('private-owner', 'private-client', 'private-echo', 'create-timer', 'ask', now);
     policy.setMasterDisabled('private-owner', 'private-echo', true, now);
+    policy.setAssistantLabels('private-owner', 'private-client', ['private-assistant'], now);
     const inspected = JSON.stringify({
       grants: db.prepare('SELECT * FROM standing_policy_grants').all(),
       audit: db.prepare('SELECT * FROM standing_policy_audit').all(),
       disabled: db.prepare('SELECT * FROM standing_policy_master_disabled').all(),
       overrides: db.prepare('SELECT * FROM standing_policy_task_overrides').all(),
+      assistants: db.prepare('SELECT * FROM standing_assistant_labels').all(),
     });
-    assert.doesNotMatch(inspected, /private-owner|private-client|private-echo|private-list/);
+    assert.doesNotMatch(inspected, /private-owner|private-client|private-echo|private-list|private-assistant/);
 
     db.close();
     dbClosed = true;
@@ -192,6 +233,8 @@ test('policy scopes are sealed, persist across restart, and revoked grants stay 
     db = new DatabaseSync(path);
     dbClosed = false;
     policy = store(journal);
+    assert.deepEqual(policy.assistantLabels('private-owner', 'private-client'), ['private-assistant']);
+    assert.deepEqual(policy.assistantLabels('private-owner', 'other-client'), []);
     assert.equal(policy.decide('private-owner', 'private-client', 'create-timer', 'private-echo'), 'disabled');
     assert.equal(policy.decide('private-owner', 'other-client', 'create-timer', 'private-echo'), 'disabled');
     assert.equal(policy.decide('private-owner', 'private-client', 'add-item', 'private-list'), 'grant');

@@ -56,6 +56,22 @@ test('urgent boost settings default off and round-trip only valid Alexa-scale ta
   }
 });
 
+test('owner room and floor metadata round-trips without deriving it from notes', () => {
+  const catalog = parseCatalog(doc({
+    legacy: { category: 'other', description: 'Kitchen upstairs' },
+    named: { category: 'other', description: 'Owner note', room: ' Kitchen ', floor: 'Upper' },
+    blank: { category: 'other', room: '', floor: '   ' },
+  }));
+  assert.equal(catalog.get('legacy')?.room, undefined);
+  assert.equal(catalog.get('legacy')?.floor, undefined);
+  assert.deepEqual(catalog.get('named'), { category: 'other', description: 'Owner note', room: 'Kitchen', floor: 'Upper' });
+  assert.deepEqual(catalog.get('blank'), { category: 'other' });
+  assert.deepEqual(parseCatalog(JSON.stringify({ version: 1, devices: Object.fromEntries(catalog) })).get('named'), catalog.get('named'));
+  for (const entry of [{ room: 1 }, { floor: 'x'.repeat(101) }]) {
+    assert.throws(() => parseCatalog(doc({ a: { category: 'other', ...entry } })), CatalogError);
+  }
+});
+
 test('a missing file is an empty catalog and a corrupt one is an error; saves keep a backup', () => {
   const dir = mkdtempSync(join(tmpdir(), 'catalog-'));
   const path = join(dir, 'device-catalog.json');
@@ -149,6 +165,31 @@ test('list_devices and get_device_catalog show the owner\'s notes to the agent',
     const read = await s.call('get_device_catalog', {});
     assert.equal(read.body?.devices.lamp.description, 'Hall lamp');
     assert.equal(read.body?.groups['low-risk'], 'allow');
+  } finally { await s.stop(); }
+});
+
+test('ordinary MCP catalog tools cannot see or change owner location metadata', async () => {
+  const s = await start({ lamp: { category: 'light', description: 'Existing note', room: 'Kitchen', floor: 'Upper' } });
+  try {
+    const listed = await s.call('list_devices', {});
+    const lamp = (listed.body?.devices as Array<Record<string, any>>).find((d) => d.id === 'lamp');
+    assert.deepEqual(lamp?.catalog, { category: 'light', description: 'Existing note' });
+    const read = await s.call('get_device_catalog', {});
+    assert.deepEqual(read.body?.devices.lamp, { category: 'light', description: 'Existing note' });
+    for (const change of [
+      { set: { lamp: { category: 'light', room: 'Office', floor: 'Upper' } } },
+      { remove: ['lamp'] },
+      { set: { other: { category: 'other', room: 'Office' } } },
+    ]) {
+      assert.equal((await s.call('update_device_catalog', change)).body?.reason, 'invalid_change');
+    }
+    const legacy = { set: { lamp: { category: 'light', description: 'Updated note' } } };
+    const asked = await s.call('update_device_catalog', legacy);
+    assert.equal(asked.result.resultType, 'input_required');
+    assert.equal((await s.call('update_device_catalog', legacy, accept(asked.result.requestState))).body?.status, 'saved');
+    assert.equal(s.catalog.get().get('lamp')?.room, 'Kitchen');
+    assert.equal(s.catalog.get().get('lamp')?.floor, 'Upper');
+    assert.equal(s.catalog.get().get('lamp')?.description, 'Updated note');
   } finally { await s.stop(); }
 });
 

@@ -50,6 +50,191 @@ test('unknown and disallowed targets are refused identically', async () => {
   assert.equal(s.adapter.writes.length, 0);
 });
 
+test('speech and volume permissions are independent, connection-bound and rechecked at dispatch', async () => {
+  const adapter = new FakeAlexa({ echo, write: () => ({ status: 'response_received', body: '' }) });
+  const journal = new SqliteJournal(':memory:');
+  const grants = journal.standingGrants(Buffer.alloc(32, 31));
+  const context = { principal: 'owner', client: 'client-a' };
+  const service = new SpeechService(adapter, journal, {
+    policy: 'approve', targets: ['Kitchen Echo'], sharedLimit: 20,
+    clientPermission: (ctx, target, action) => grants.speechPermission(ctx.principal, ctx.client, target.serial, action).mode,
+  }, new ApprovalSigner(Buffer.alloc(32, 7)));
+  try {
+    grants.setSpeechPermission('owner', 'client-a', 'SER-KITCHEN-1', 'announce', 'allow', 0, new Date());
+    assert.equal((await service.say(context, { text: 'Hello', mode: 'announce', devices: ['Kitchen Echo'] })).status, 'accepted');
+    assert.equal((await service.say({ ...context, client: 'client-b' }, {
+      text: 'Hello', mode: 'announce', devices: ['Kitchen Echo'],
+    })).status, 'confirmation_required');
+    assert.equal((await service.setVolume(context, { device: 'Kitchen Echo', level: 20 })).status, 'confirmation_required');
+    grants.setSpeechPermission('owner', 'client-a', 'SER-KITCHEN-1', 'volume', 'off', 0, new Date());
+    assert.equal((await service.setVolume(context, { device: 'Kitchen Echo', level: 20 })).reason, 'target_not_allowed');
+    const originalOpen = journal.open.bind(journal);
+    journal.open = async (...args) => {
+      const opened = await originalOpen(...args);
+      grants.setSpeechPermission('owner', 'client-a', 'SER-KITCHEN-1', 'announce', 'off', 1, new Date());
+      return opened;
+    };
+    assert.equal((await service.say(context, { text: 'Later', mode: 'announce', devices: ['Kitchen Echo'] })).reason, 'target_not_allowed');
+    assert.equal(adapter.writes.filter((call) => call.method === 'speak').length, 1);
+  } finally { journal.close(); }
+});
+
+test('volume serials cannot be redirected by a different Echo name', async () => {
+  const adapter = new FakeAlexa({ echo: { devices: [
+    { accountName: 'SER-TARGET', serialNumber: 'SER-OTHER', online: true },
+    { accountName: 'Target', serialNumber: 'SER-TARGET', online: true },
+  ] }, write: () => ({ status: 'response_received', body: '' }) });
+  const journal = new SqliteJournal(':memory:');
+  try {
+    const service = new SpeechService(adapter, journal, { policy: 'allow', targets: ['*'] }, undefined);
+    assert.equal((await service.setVolume({ principal: 'owner', client: 'client' }, { device: 'SER-TARGET', level: 20 })).status, 'accepted');
+    assert.equal(adapter.writes[0]?.args[0], 'SER-TARGET');
+  } finally { journal.close(); }
+});
+
+test('a group cannot bypass member restrictions or add members after approval', async () => {
+  const devices = [
+    { accountName: 'Kitchen', serialNumber: 'kitchen', online: true, clusterMembers: [] as string[] },
+    { accountName: 'Office', serialNumber: 'office', online: true, clusterMembers: [] as string[] },
+    { accountName: 'Everywhere', serialNumber: 'group', online: true, deviceFamily: 'WHA', clusterMembers: ['kitchen'] },
+  ];
+  const adapter = new FakeAlexa({ echo: { devices }, write: () => ({ status: 'response_received', body: '' }) });
+  const journal = new SqliteJournal(':memory:');
+  const grants = journal.standingGrants(Buffer.alloc(32, 31));
+  const context = { principal: 'owner', client: 'client' };
+  const service = new SpeechService(adapter, journal, { policy: 'allow', targets: ['*'], sharedLimit: 20,
+    clientPermission: (ctx, target, action) => grants.speechPermission(ctx.principal, ctx.client, target.serial, action).mode,
+  }, undefined);
+  try {
+    grants.setSpeechPermission('owner', 'client', 'kitchen', 'announce', 'off', 0, new Date());
+    assert.equal((await service.say(context, { text: 'Hello', mode: 'announce', devices: ['Everywhere'] })).reason, 'target_not_allowed');
+    grants.setSpeechPermission('owner', 'client', 'kitchen', 'announce', 'inherit', 1, new Date());
+    const original = adapter.echoDevices.bind(adapter);
+    let reads = 0;
+    adapter.echoDevices = async () => {
+      if (++reads === 2) devices[2]!.clusterMembers.push('office');
+      return original();
+    };
+    assert.equal((await service.say(context, { text: 'Hello', mode: 'announce', devices: ['Everywhere'] })).reason, 'target_not_allowed');
+    assert.equal(adapter.writes.length, 0);
+  } finally { journal.close(); }
+});
+
+test('ordinary group approval is bound to the speakers in the group', async () => {
+  const devices = [
+    { accountName: 'Kitchen', serialNumber: 'kitchen', online: true, clusterMembers: [] as string[] },
+    { accountName: 'Office', serialNumber: 'office', online: true, clusterMembers: [] as string[] },
+    { accountName: 'Everywhere', serialNumber: 'group', online: true, deviceFamily: 'WHA', clusterMembers: ['kitchen'] },
+  ];
+  const adapter = new FakeAlexa({ echo: { devices } });
+  const journal = new SqliteJournal(':memory:');
+  const service = new SpeechService(adapter, journal, { policy: 'approve', targets: ['*'] }, new ApprovalSigner(Buffer.alloc(32, 7)));
+  const context = { principal: 'owner', client: 'client' };
+  const request = { text: 'Hello', mode: 'announce' as const, devices: ['Everywhere'] };
+  try {
+    const first = await service.say(context, request);
+    assert.equal(first.status, 'confirmation_required');
+    assert.match(first.question ?? '', /Kitchen/);
+    devices[2]!.clusterMembers.push('office');
+    const changed = await service.say(context, request, {
+      canElicit: false, confirmation: { approvalId: first.approvalId, confirmed: true },
+    });
+    assert.equal(changed.reason, 'approval_invalid');
+    assert.equal(adapter.writes.length, 0);
+  } finally { journal.close(); }
+});
+
+test('group volume respects member permissions and rechecks membership before writing', async () => {
+  const devices = [
+    { accountName: 'Kitchen', serialNumber: 'kitchen', online: true, clusterMembers: [] as string[] },
+    { accountName: 'Office', serialNumber: 'office', online: true, clusterMembers: [] as string[] },
+    { accountName: 'Everywhere', serialNumber: 'group', online: true, deviceFamily: 'WHA', clusterMembers: ['kitchen'] },
+  ];
+  const adapter = new FakeAlexa({ echo: { devices } });
+  const journal = new SqliteJournal(':memory:');
+  const grants = journal.standingGrants(Buffer.alloc(32, 31));
+  const context = { principal: 'owner', client: 'client' };
+  const service = new SpeechService(adapter, journal, { policy: 'allow', targets: ['*'],
+    clientPermission: (ctx, target, action) => grants.speechPermission(ctx.principal, ctx.client, target.serial, action).mode,
+  }, undefined);
+  try {
+    grants.setSpeechPermission('owner', 'client', 'kitchen', 'volume', 'off', 0, new Date());
+    assert.equal((await service.setVolume(context, { device: 'Everywhere', level: 20 })).reason, 'target_not_allowed');
+    const group = (await service.permissionInventory()).find((target) => target.serial === 'group')!;
+    assert.match(service.permissionStatus(context, group, 'volume').reason, /Kitchen/);
+    grants.setSpeechPermission('owner', 'client', 'kitchen', 'volume', 'inherit', 1, new Date());
+    const original = adapter.echoDevices.bind(adapter);
+    let reads = 0;
+    adapter.echoDevices = async () => {
+      if (++reads === 2) devices[2]!.clusterMembers.push('office');
+      return original();
+    };
+    assert.equal((await service.setVolume(context, { device: 'Everywhere', level: 20 })).status, 'not_dispatched');
+    assert.equal(adapter.writes.length, 0);
+  } finally { journal.close(); }
+});
+
+test('urgent bypass permission can require approval without changing inherited emergency behavior', async () => {
+  const adapter = new FakeAlexa({ echo, write: () => ({ status: 'response_received', body: '' }) });
+  const journal = new SqliteJournal(':memory:');
+  const grants = journal.standingGrants(Buffer.alloc(32, 31));
+  const service = new SpeechService(adapter, journal, { policy: 'approve', targets: ['Kitchen Echo'], urgentReasons: ['emergency'],
+    clientPermission: (ctx, target, action) => grants.speechPermission(ctx.principal, ctx.client, target.serial, action).mode,
+  }, new ApprovalSigner(Buffer.alloc(32, 7)));
+  const request = { text: 'Attention', mode: 'speak' as const, devices: ['Kitchen Echo'], reason: 'emergency' };
+  try {
+    assert.equal((await service.say({ principal: 'owner', client: 'inherited' }, request)).status, 'accepted');
+    grants.setSpeechPermission('owner', 'client', 'SER-KITCHEN-1', 'urgent', 'ask', 0, new Date());
+    assert.equal((await service.say({ principal: 'owner', client: 'client' }, request)).status, 'confirmation_required');
+    grants.setSpeechPermission('owner', 'client', 'SER-KITCHEN-1', 'announce', 'off', 0, new Date());
+    const target = (await service.permissionInventory())[0]!;
+    assert.equal(service.permissionStatus({ principal: 'owner', client: 'client' }, target, 'urgent').status, 'Off');
+    assert.equal((await service.say({ principal: 'owner', client: 'client' }, request)).reason, 'target_not_allowed');
+    assert.equal(adapter.writes.filter((call) => call.method === 'speak').length, 1);
+  } finally { journal.close(); }
+});
+
+test('configured urgent group announcements retain their existing direct-target behavior', async () => {
+  const devices = [
+    { accountName: 'Offline Kitchen', serialNumber: 'kitchen', online: false, clusterMembers: [] },
+    { accountName: 'Everywhere', serialNumber: 'group', online: true, deviceFamily: 'WHA', clusterMembers: ['kitchen'] },
+  ];
+  const adapter = new FakeAlexa({ echo: { devices }, write: () => ({ status: 'response_received', body: '' }) });
+  const journal = new SqliteJournal(':memory:');
+  const catalog = parseCatalog(JSON.stringify({ version: 1, devices: {
+    group: { category: 'other', speaker: { announce: true, urgent: true } },
+  } }));
+  const service = new SpeechService(adapter, journal, { policy: 'approve', targets: [], urgentReasons: ['emergency'],
+    catalog: () => catalog }, new ApprovalSigner(Buffer.alloc(32, 7)));
+  const context = { principal: 'owner', client: 'client' };
+  try {
+    const group = (await service.permissionInventory()).find((target) => target.serial === 'group')!;
+    assert.equal(service.permissionStatus(context, group, 'urgent').status, 'Allowed');
+    assert.equal((await service.say(context, { text: 'Attention', mode: 'announce', devices: ['Everywhere'], reason: 'emergency' })).status, 'accepted');
+    assert.equal((await service.say(context, { text: 'Ordinary', mode: 'announce', devices: ['Everywhere'] })).reason, 'device_offline');
+    assert.equal(adapter.writes.filter((call) => call.method === 'speak').length, 1);
+  } finally { journal.close(); }
+});
+
+test('globally disabled Echoes cannot speak or receive volume commands even when speaker flags allow them', async () => {
+  const adapter = new FakeAlexa({ echo, write: () => ({ status: 'response_received', body: '' }) });
+  const journal = new SqliteJournal(':memory:');
+  const catalog = parseCatalog(JSON.stringify({ version: 1, devices: {
+    'SER-KITCHEN-1': { category: 'other', disabled: true, speaker: { announce: true, volume: true, urgent: true } },
+  } }));
+  const service = new SpeechService(adapter, journal, { policy: 'allow', targets: ['*'], catalog: () => catalog }, undefined);
+  try {
+    assert.deepEqual(await service.speakers(), []);
+    assert.equal((await service.say({ principal: 'owner', client: 'client' }, {
+      text: 'Hello', mode: 'announce', devices: ['Kitchen Echo'],
+    })).reason, 'target_not_allowed');
+    assert.equal((await service.setVolume({ principal: 'owner', client: 'client' }, {
+      device: 'Kitchen Echo', level: 50,
+    })).reason, 'target_not_allowed');
+    assert.equal(adapter.writes.length, 0);
+  } finally { journal.close(); }
+});
+
 test('Master Disabled blocks speak and announce before approval or urgent volume preparation', async () => {
   const adapter = new FakeAlexa({
     echo: { devices: [{ ...echo.devices[0], deviceType: 'type-kitchen' }] },
@@ -79,6 +264,9 @@ test('Master Disabled blocks speak and announce before approval or urgent volume
       });
       assert.deepEqual(reply, { status: 'rejected', reason: 'master_disabled' });
     }
+    assert.deepEqual(await service.setVolume({ principal: 'owner', client: 'client' }, {
+      device: 'Kitchen Echo', level: 50,
+    }), { status: 'rejected', reason: 'master_disabled' });
     assert.equal(volumePreparations, 0);
     assert.equal(adapter.writes.length, 0);
   } finally { journal.close(); }

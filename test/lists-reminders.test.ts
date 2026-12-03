@@ -273,10 +273,16 @@ test('list inventory diagnostic is read-only, scoped and returns only aggregate 
 
 test('MCP list continuation is private, scope-bound and leaves the legacy read unchanged', async () => {
   const service = await serve(true);
-  Object.assign(service.adapter, { listItemsPage: async (_id: string, _limit: number, token?: string) =>
-    token === undefined ? { items: [{ itemId: 'i1', itemName: 'First' }], nextToken: 'private-source-token' }
-      : { items: [{ itemId: 'i2', itemName: 'Second' }] } });
+  Object.assign(service.adapter, {
+    lists: async () => [{ listId: 'L1', listName: 'Shopping' }, { listId: 'L2', listType: 'TASK' }, { listId: 'L3', name: 'Alternate' }],
+    listItemsPage: async (_id: string, _limit: number, token?: string) =>
+      token === undefined ? { items: [{ itemId: 'i1', itemName: 'First' }], nextToken: 'private-source-token' }
+        : { items: [{ itemId: 'i2', itemName: 'Second' }] },
+  });
   try {
+    const inventory = await service.rpc('owner', 'tools/call', { name: 'list_managed_lists', arguments: {} });
+    assert.deepEqual(JSON.parse(inventory.result?.content?.[0]?.text ?? '{}').lists.map((list: { name: string }) => list.name),
+      ['Shopping', 'TASK', 'Alternate']);
     const request = (cursor?: string) => ({ name: 'get_managed_list_items', arguments: { listId: 'L1', limit: 1, ...(cursor ? { cursor } : {}) } });
     const first = await service.rpc('owner', 'tools/call', request());
     const page = JSON.parse(first.result?.content?.[0]?.text ?? '{}') as { nextCursor: string; items: Array<{ id: string }> };

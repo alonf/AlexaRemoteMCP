@@ -9,6 +9,9 @@ import { VolumeRecoveryStore } from './volume-recovery-store.js';
 import { SpeechThrottle } from './speech-throttle.js';
 import { OwnerReviewStore } from './owner-review-store.js';
 import { StandingGrantStore } from './standing-grant-store.js';
+import { ScheduledAnnouncementStore } from './scheduled-announcement-store.js';
+import { AllEchoAnnouncementStore } from './all-echo-announcement-store.js';
+import { ManagementApprovalStore } from './management-approval-store.js';
 
 interface Row {
   operation_id: string;
@@ -176,8 +179,10 @@ export class SqliteJournal implements OperationStore {
   }
 
   hasPersonalReviews(): boolean {
-    const table = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'personal_reviews'").get();
-    return table !== undefined && this.db.prepare('SELECT 1 FROM personal_reviews LIMIT 1').get() !== undefined;
+    return ['personal_reviews', 'personal_review_history'].some((name) => {
+      const table = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name);
+      return table !== undefined && this.db.prepare(`SELECT 1 FROM ${name} LIMIT 1`).get() !== undefined;
+    });
   }
 
   ownerReviews(key: Buffer): OwnerReviewStore {
@@ -188,15 +193,39 @@ export class SqliteJournal implements OperationStore {
     return new StandingGrantStore(this.db, key);
   }
 
+  scheduledAnnouncements(key: Buffer): ScheduledAnnouncementStore {
+    return new ScheduledAnnouncementStore(this.db, key);
+  }
+
+  allEchoAnnouncements(key: Buffer): AllEchoAnnouncementStore {
+    return new AllEchoAnnouncementStore(this.db, key);
+  }
+
+  managementApprovals(key: Buffer, grants: StandingGrantStore): ManagementApprovalStore {
+    return new ManagementApprovalStore(this.db, key, grants);
+  }
+
   hasStandingGrants(): boolean {
     const tables = [
       'standing_grants',
       'standing_policy_grants',
       'standing_policy_master_disabled',
+      'standing_master_disabled_versions',
       'standing_policy_task_overrides',
+      'standing_task_override_versions',
       'standing_policy_audit',
       'standing_policy_versions',
       'standing_grant_connections',
+      'standing_assistant_labels',
+      'standing_management_view',
+      'standing_management_metadata',
+      'standing_management_permissions',
+      'standing_speech_permissions',
+      'scheduled_announcements',
+      'scheduled_announcement_history',
+      'all_echo_announcements',
+      'management_approvals',
+      'management_approval_history',
     ];
     return tables.some((name) => {
       const exists = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name);

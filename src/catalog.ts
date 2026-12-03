@@ -1,5 +1,6 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync, copyFileSync, existsSync, openSync, fsyncSync, closeSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { CATEGORIES, type Category, type Mode } from './action-policy.js';
 
 export class CatalogError extends Error {}
@@ -38,6 +39,8 @@ export interface CatalogEntry {
   groupKind?: GroupKind;
   members?: string[];
   description?: string;
+  room?: string;
+  floor?: string;
   // A disabled device is invisible to MCP clients: not listed, not readable, not controllable.
   disabled?: boolean;
 }
@@ -47,7 +50,7 @@ export const EMPTY_CATALOG: Catalog = new Map();
 
 const MAX_ENTRIES = 2000;
 const MAX_DESCRIPTION = 300;
-const KEYS = new Set(['category', 'group', 'groupKind', 'members', 'description', 'disabled', 'operations', 'speaker', 'personalNotifications']);
+const KEYS = new Set(['category', 'group', 'groupKind', 'members', 'description', 'room', 'floor', 'disabled', 'operations', 'speaker', 'personalNotifications']);
 const SPEAKER_KEYS = new Set(['announce', 'urgent', 'volume', 'volumeMax', 'urgentBoost', 'urgentVolume', 'features']);
 const FEATURE = /^[a-z_]{1,32}$/;
 
@@ -82,7 +85,7 @@ function parseEntry(id: string, raw: unknown): CatalogEntry {
   const where = `device ${id.slice(0, 40)}`;
   if (!isRecord(raw)) throw new CatalogError(`catalog ${where}: entry must be an object`);
   for (const key of Object.keys(raw)) if (!KEYS.has(key)) throw new CatalogError(`catalog ${where}: unknown field ${key.slice(0, 40)}`);
-  const { category, group, groupKind, members, description, disabled, operations, speaker, personalNotifications } = raw;
+  const { category, group, groupKind, members, description, room, floor, disabled, operations, speaker, personalNotifications } = raw;
   if (typeof category !== 'string' || !(CATALOG_CATEGORIES as readonly string[]).includes(category)) {
     throw new CatalogError(`catalog ${where}: unknown category`);
   }
@@ -121,6 +124,12 @@ function parseEntry(id: string, raw: unknown): CatalogEntry {
   if (description !== undefined) {
     if (typeof description !== 'string') throw new CatalogError(`catalog ${where}: description must be text`);
     entry.description = cleanText(description);
+  }
+  for (const [field, value] of [['room', room], ['floor', floor]] as const) {
+    if (value === undefined) continue;
+    if (typeof value !== 'string' || value.length > 100) throw new CatalogError(`catalog ${where}: ${field} must be text of at most 100 characters`);
+    const cleaned = cleanText(value);
+    if (cleaned) entry[field] = cleaned;
   }
   return entry;
 }
@@ -167,14 +176,21 @@ export function saveCatalogFile(path: string, catalog: Catalog): void {
 
 // Holds the live catalog so an approved edit takes effect on the next call; persists to the file when one is configured.
 export class CatalogStore {
+  private readonly epoch = randomUUID();
+  private generation = 0;
   constructor(private catalog: Catalog = EMPTY_CATALOG, private readonly path?: string) {}
 
   get(): Catalog {
     return this.catalog;
   }
 
+  revision(): string {
+    return `${this.epoch}:${this.generation}`;
+  }
+
   replace(next: Catalog): void {
     if (this.path) saveCatalogFile(this.path, next);
     this.catalog = next;
+    this.generation++;
   }
 }

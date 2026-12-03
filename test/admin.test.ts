@@ -59,18 +59,18 @@ test('an admin token lists devices, edits one entry and persists it, backing up 
     const list = (await (await fetch(`${s.base}/admin/api/devices`, { headers: bearer })).json()) as { devices: Array<{ id: string; catalog?: unknown }> };
     assert.deepEqual(list.devices.map((d) => [d.id, d.catalog !== undefined]), [['lamp', true], ['new', false]]);
 
-    const edit = await fetch(`${s.base}/admin/api/catalog`, { method: 'PATCH', headers: bearer, body: JSON.stringify({ set: { new: { category: 'heater', group: 'requires-approval' } } }) });
+    const edit = await fetch(`${s.base}/admin/api/catalog`, { method: 'PATCH', headers: { ...bearer, 'if-match': service.snapshot().revision }, body: JSON.stringify({ set: { new: { category: 'heater', group: 'requires-approval' } } }) });
     assert.equal(edit.status, 200);
     assert.equal(snapshots.length, 1);
     assert.equal(parseCatalog(snapshots[0] ?? '').has('new'), false);
     assert.equal(loadCatalogFile(path).get('new')?.category, 'heater');
 
-    const bad = await fetch(`${s.base}/admin/api/catalog`, { method: 'PATCH', headers: bearer, body: JSON.stringify({ set: { x: { category: 'toaster' } } }) });
+    const bad = await fetch(`${s.base}/admin/api/catalog`, { method: 'PATCH', headers: { ...bearer, 'if-match': service.snapshot().revision }, body: JSON.stringify({ set: { x: { category: 'toaster' } } }) });
     assert.equal(bad.status, 400);
-    const badShape = await fetch(`${s.base}/admin/api/catalog`, { method: 'PATCH', headers: bearer, body: JSON.stringify({ remove: 'lamp' }) });
+    const badShape = await fetch(`${s.base}/admin/api/catalog`, { method: 'PATCH', headers: { ...bearer, 'if-match': service.snapshot().revision }, body: JSON.stringify({ remove: 'lamp' }) });
     assert.equal(badShape.status, 400);
 
-    const replaced = await fetch(`${s.base}/admin/api/catalog`, { method: 'PUT', headers: bearer, body: doc({ only: { category: 'ac' } }) });
+    const replaced = await fetch(`${s.base}/admin/api/catalog`, { method: 'PUT', headers: { ...bearer, 'if-match': service.snapshot().revision }, body: doc({ only: { category: 'ac' } }) });
     assert.equal(replaced.status, 200);
     assert.deepEqual([...loadCatalogFile(path).keys()], ['only']);
     assert.equal(snapshots.length, 2);
@@ -82,7 +82,7 @@ test('if the pre-edit backup fails, nothing is changed', async () => {
   const s = await startAuthServer({ adminCatalog: service });
   try {
     const bearer = { authorization: `Bearer ${await adminToken(s)}`, 'content-type': 'application/json' };
-    const edit = await fetch(`${s.base}/admin/api/catalog`, { method: 'PATCH', headers: bearer, body: JSON.stringify({ set: { lamp: { category: 'heater' } } }) });
+    const edit = await fetch(`${s.base}/admin/api/catalog`, { method: 'PATCH', headers: { ...bearer, 'if-match': service.snapshot().revision }, body: JSON.stringify({ set: { lamp: { category: 'heater' } } }) });
     assert.equal(edit.status, 503);
     assert.equal(((await edit.json()) as { reason: string }).reason, 'backup_failed');
     assert.equal(store.get().get('lamp')?.category, 'light');
@@ -154,7 +154,7 @@ test('only the owner page can decide a personal request; an MCP client retries a
     assert.equal(s.adapter.writes.length, 0);
     assert.match(JSON.stringify(await call()), /accepted/);
     assert.equal(s.adapter.writes.length, 1);
-    assert.match(await (await fetch(`${s.base}/admin/catalog`)).text(), /description\.textContent = review\.summary/);
+    assert.match(await (await fetch(`${s.base}/admin/catalog`)).text(), /description\.textContent = [^;]*review\.summary/);
   } finally { await client?.close(); await s.stop(); }
 });
 
@@ -167,7 +167,7 @@ test('the owner can edit and reload urgent boost settings through the backed-up 
     const bearer = { authorization: `Bearer ${await adminToken(s)}`, 'content-type': 'application/json' };
     const speaker = { announce: true, urgent: true, volume: true, volumeMax: 65, urgentBoost: true, urgentVolume: 70 };
     const response = await fetch(`${s.base}/admin/api/catalog`, {
-      method: 'PATCH', headers: bearer, body: JSON.stringify({ set: { 'echo-1': { category: 'other', speaker } } }),
+      method: 'PATCH', headers: { ...bearer, 'if-match': service.snapshot().revision }, body: JSON.stringify({ set: { 'echo-1': { category: 'other', speaker } } }),
     });
     assert.equal(response.status, 200);
     assert.equal(parseCatalog(snapshots[0] ?? '').has('echo-1'), false);
@@ -193,7 +193,7 @@ test('owner catalog stores per-Echo timer and reminder permissions without chang
     const read = async () => await (await fetch(`${s.base}/admin/api/devices`, { headers })).json() as { speakers: Array<{ personalNotifications: boolean }> };
     assert.equal((await read()).speakers[0]?.personalNotifications, true);
     const edit = async (enabled: boolean) => fetch(`${s.base}/admin/api/catalog`, {
-      method: 'PATCH', headers, body: JSON.stringify({ set: { 'echo-1': { category: 'other', personalNotifications: enabled } } }),
+      method: 'PATCH', headers: { ...headers, 'if-match': service.snapshot().revision }, body: JSON.stringify({ set: { 'echo-1': { category: 'other', personalNotifications: enabled } } }),
     });
     assert.equal((await edit(false)).status, 200);
     assert.equal((await read()).speakers[0]?.personalNotifications, false);
@@ -207,6 +207,90 @@ test('owner catalog stores per-Echo timer and reminder permissions without chang
   } finally { await s.stop(); }
 });
 
+test('owner can edit Echo location without changing notes or notification restrictions', async () => {
+  const { service, path } = setup();
+  const adapter = new FakeAlexa({ echo: { devices: [{ serialNumber: 'echo-1', accountName: 'Echo', online: true }] } });
+  const s = await startAuthServer({ adminCatalog: service, adapter });
+  try {
+    const headers = { authorization: `Bearer ${await adminToken(s)}`, 'content-type': 'application/json' };
+    const entry = { category: 'other', room: 'Kitchen', floor: 'Upper', description: 'Existing note', personalNotifications: false };
+    const response = await fetch(`${s.base}/admin/api/catalog`, {
+      method: 'PATCH', headers: { ...headers, 'if-match': service.snapshot().revision }, body: JSON.stringify({ set: { 'echo-1': entry } }),
+    });
+    assert.equal(response.status, 200);
+    assert.deepEqual(loadCatalogFile(path).get('echo-1'), entry);
+    const devices = await (await fetch(`${s.base}/admin/api/devices`, { headers })).json() as { speakers: Array<{ catalog: unknown }> };
+    assert.deepEqual(devices.speakers[0]?.catalog, entry);
+    assert.equal(adapter.writes.length, 0);
+  } finally { await s.stop(); }
+});
+
+test('stale catalog tabs cannot overwrite a newer restriction and fresh patches preserve other fields', async () => {
+  const { service } = setup();
+  await service.adminEdit({ set: { echo: { category: 'other', room: 'Old', description: 'Note', speaker: { announce: true, urgent: true } } } });
+  const s = await startAuthServer({ adminCatalog: service });
+  try {
+    const headers = { authorization: `Bearer ${await adminToken(s)}`, 'content-type': 'application/json' };
+    const inventory = await (await fetch(`${s.base}/admin/api/devices`, { headers })).json() as { catalogRevision: string };
+    const patch = (revision: string, value: unknown) => fetch(`${s.base}/admin/api/catalog`, {
+      method: 'PATCH', headers: { ...headers, 'if-match': revision }, body: JSON.stringify({ patch: { echo: value } }),
+    });
+    assert.equal((await fetch(`${s.base}/admin/api/catalog`, { method: 'PATCH', headers, body: '{}' })).status, 428);
+    const restriction = await patch(inventory.catalogRevision, { speaker: { announce: false } });
+    assert.equal(restriction.status, 200);
+    const next = await restriction.json() as { revision: string };
+    assert.equal((await patch(inventory.catalogRevision, { room: 'Kitchen' })).status, 409);
+    assert.equal((await fetch(`${s.base}/admin/api/catalog`, {
+      method: 'PUT', headers: { ...headers, 'if-match': inventory.catalogRevision }, body: doc({}),
+    })).status, 409);
+    assert.equal((await fetch(`${s.base}/admin/api/catalog`, {
+      method: 'PATCH', headers: { ...headers, 'if-match': inventory.catalogRevision }, body: JSON.stringify({ remove: ['echo'] }),
+    })).status, 409);
+    assert.deepEqual(service.read().get('echo'), { category: 'other', room: 'Old', description: 'Note', speaker: { urgent: true } });
+    assert.equal((await patch(next.revision, { room: 'Kitchen' })).status, 200);
+    assert.deepEqual(service.read().get('echo'), { category: 'other', room: 'Kitchen', description: 'Note', speaker: { urgent: true } });
+    assert.equal((await patch(inventory.catalogRevision, { room: 'Old' })).status, 409);
+  } finally { await s.stop(); }
+});
+
+test('overlapping catalog backups cannot commit snapshots over one another', async () => {
+  const releases: Array<() => void> = [];
+  let entered!: () => void;
+  const bothEntered = new Promise<void>((resolve) => { entered = resolve; });
+  const { service } = setup(async () => {
+    await new Promise<void>((resolve) => { releases.push(resolve); if (releases.length === 2) entered(); });
+  });
+  const revision = service.snapshot().revision;
+  const first = service.adminPatch({ lamp: { room: 'Study' } }, revision);
+  const second = service.adminPatch({ lamp: { speaker: { announce: true } } }, revision);
+  await bothEntered;
+  releases[1]!();
+  assert.equal((await second).status, 'saved');
+  releases[0]!();
+  assert.equal((await first).reason, 'catalog_changed');
+  assert.deepEqual(service.read().get('lamp'), { category: 'light', group: 'low-risk', speaker: { announce: true } });
+});
+
+test('owner inventory separates discovered speaker groups and retains unavailable cataloged Echoes', async () => {
+  const { service } = setup();
+  await service.adminEdit({ set: { missing: { category: 'other', speaker: { announce: true } } } });
+  const adapter = new FakeAlexa({ echo: { devices: [
+    { serialNumber: 'one', accountName: 'Kitchen', online: true },
+    { serialNumber: 'group', accountName: 'Everywhere', online: false, deviceFamily: 'WHA', clusterMembers: ['one'] },
+  ] } });
+  const s = await startAuthServer({ adminCatalog: service, adapter });
+  try {
+    const headers = { authorization: `Bearer ${await adminToken(s)}` };
+    const devices = await (await fetch(`${s.base}/admin/api/devices`, { headers })).json() as {
+      speakers: Array<{ id: string; name: string; isGroup: boolean; online: boolean }>;
+    };
+    assert.deepEqual(devices.speakers.map((speaker) => [speaker.id, speaker.isGroup, speaker.online]), [
+      ['one', false, true], ['group', true, false], ['missing', false, false],
+    ]);
+    assert.equal(devices.speakers[2]?.name, 'Unavailable Echo');
+  } finally { await s.stop(); }
+});
+
 test('notification checkbox saves explicit changes without creating speaker settings', async () => {
   const html = adminPage('test');
   const script = html.slice(html.indexOf('const timers = new Map();'), html.indexOf('async function loadRecovery()'));
@@ -214,8 +298,8 @@ test('notification checkbox saves explicit changes without creating speaker sett
   let scheduled: (() => Promise<void>) | undefined;
   const changes: Array<Record<string, unknown>> = [];
   const context = {
-    rows: [], entryOf: () => ({}), setStatus: () => undefined, fail: () => undefined,
-    document: { createElement: () => ({}) },
+    rows: [], setStatus: () => undefined, fail: () => undefined, technicalId: () => ({}), renderCount: () => undefined,
+    document: { createElement: () => ({ append: () => undefined }) },
     $: () => ({ textContent: '', insertRow: () => ({ insertCell: () => {
       const cell: { child?: { checked?: boolean; onchange?: () => void }; append: (value: object) => void } = { append(value) { this.child = value; } };
       cells.push(cell);
@@ -223,20 +307,114 @@ test('notification checkbox saves explicit changes without creating speaker sett
     } }) }),
     setTimeout: (callback: () => Promise<void>) => { scheduled = callback; return 1; },
     clearTimeout: () => undefined,
-    api: async (_method: string, _path: string, body: string) => {
+    catalogWrite: async (_method: string, body: string) => {
       changes.push(JSON.parse(body) as Record<string, unknown>);
-      return { ok: true };
+      return { ok: true, body: {} };
     },
   };
   runInNewContext(`${script}\nrenderSpeakers([{ id: 'echo-1', name: 'Test Echo', online: true, flags: {}, personalNotifications: true }]);`, context);
-  const box = cells[1]?.child;
+  const box = cells[3]?.child;
   assert.ok(box);
   assert.equal(box.checked, true);
   box.checked = false;
   box.onchange?.();
   assert.ok(scheduled);
   await scheduled();
-  assert.deepEqual(changes[0], { set: { 'echo-1': { category: 'other', personalNotifications: false } } });
+  assert.deepEqual(changes[0], { patch: { 'echo-1': { personalNotifications: false } } });
+});
+
+test('editing Echo room preserves the floor, notes, and speaker restrictions', async () => {
+  const html = adminPage('test');
+  const script = html.slice(html.indexOf('const timers = new Map();'), html.indexOf('async function loadRecovery()'));
+  const cells: Array<{ child?: { value?: string; onchange?: () => void } }> = [];
+  let scheduled: (() => Promise<void>) | undefined;
+  const changes: Array<Record<string, unknown>> = [];
+  const context = {
+    rows: [], setStatus: () => undefined, fail: () => undefined, technicalId: () => ({}), renderCount: () => undefined,
+    document: { createElement: () => ({ append: () => undefined }) },
+    $: () => ({ textContent: '', insertRow: () => ({ insertCell: () => {
+      const cell: { child?: { value?: string; onchange?: () => void }; append: (value: object) => void } = { append(value) { this.child = value; } };
+      cells.push(cell);
+      return cell;
+    } }) }),
+    setTimeout: (callback: () => Promise<void>) => { scheduled = callback; return 1; },
+    clearTimeout: () => undefined,
+    catalogWrite: async (_method: string, body: string) => {
+      changes.push(JSON.parse(body) as Record<string, unknown>);
+      return { ok: true, body: {} };
+    },
+  };
+  runInNewContext(`${script}\nrenderSpeakers([{ id: 'echo-1', name: 'Test Echo', online: true, flags: { announce: true }, catalog: { category: 'other', room: 'Old', floor: 'Upper', description: 'Note', speaker: { announce: true } } }]);`, context);
+  const room = cells[1]?.child;
+  assert.ok(room);
+  assert.equal(room.value, 'Old');
+  room.value = 'Kitchen';
+  room.onchange?.();
+  assert.ok(scheduled);
+  await scheduled();
+  assert.deepEqual(changes[0], { patch: { 'echo-1': { room: 'Kitchen' } } });
+});
+
+test('the page serializes catalog saves and stops queued edits on a stale revision', async () => {
+  const html = adminPage('test');
+  const script = html.slice(html.indexOf('function catalogWrite('), html.indexOf('async function loadPersonalReviews()'));
+  const calls: string[] = [];
+  let release!: () => void;
+  const firstInFlight = new Promise<void>((resolve) => { release = resolve; });
+  const context = {
+    api: async (_method: string, _path: string, _body: string, headers: { 'if-match': string }) => {
+      calls.push(headers['if-match']);
+      if (calls.length === 1) { await firstInFlight; return { ok: true, body: { revision: 'r2' } }; }
+      return { ok: false, status: 409, body: { reason: 'catalog_changed' } };
+    },
+  };
+  const run = runInNewContext(`let catalogRevision = 'r1'; let catalogWriteQueue = Promise.resolve(); ${script}
+    [catalogWrite('PATCH', '{}'), catalogWrite('PATCH', '{}'), catalogWrite('PATCH', '{}')]`, context) as Array<Promise<{ status?: number }>>;
+  await Promise.resolve();
+  assert.deepEqual(calls, ['r1']);
+  release();
+  const results = await Promise.all(run);
+  assert.deepEqual(calls, ['r1', 'r2']);
+  assert.equal(results[1]?.status, 409);
+  assert.equal(results[2]?.status, 409);
+});
+
+test('control-panel tabs restore selection and support arrow, Home and End keys', () => {
+  const html = adminPage('test');
+  const script = html.slice(html.indexOf("const tabIds = ['devices'"), html.indexOf("$('download').onclick"));
+  const items = new Map<string, {
+    hidden?: boolean; tabIndex?: number; selected?: string; focused?: boolean;
+    onclick?: () => void; onkeydown?: (event: { key: string; preventDefault(): void }) => void;
+    setAttribute(name: string, value: string): void; focus(): void;
+  }>();
+  const node = (id: string) => {
+    let item = items.get(id);
+    if (!item) {
+      item = {
+        setAttribute(name, value) { if (name === 'aria-selected') this.selected = value; },
+        focus() { this.focused = true; },
+      };
+      items.set(id, item);
+    }
+    return item;
+  };
+  const storage = new Map([['catalog_tab', 'assistants']]);
+  runInNewContext(script, {
+    $: node,
+    localStorage: { getItem: (key: string) => storage.get(key), setItem: (key: string, value: string) => storage.set(key, value) },
+  });
+  assert.equal(node('panel-assistants').hidden, false);
+  assert.equal(node('tab-assistants').selected, 'true');
+  let prevented = false;
+  node('tab-assistants').onkeydown?.({ key: 'ArrowRight', preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(node('panel-approvals').hidden, false);
+  assert.equal(node('tab-approvals').focused, true);
+  node('tab-approvals').onkeydown?.({ key: 'End', preventDefault() {} });
+  assert.equal(storage.get('catalog_tab'), 'diagnostics');
+  node('tab-diagnostics').onkeydown?.({ key: 'Home', preventDefault() {} });
+  assert.equal(storage.get('catalog_tab'), 'devices');
+  assert.equal(node('tab-diagnostics').tabIndex, -1);
 });
 
 test('a burst of edits shares one snapshot', async () => {

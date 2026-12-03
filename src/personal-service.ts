@@ -133,9 +133,18 @@ const itemLookupLimit = 1000;
 const itemCursorLifetimeMs = 5 * 60_000;
 const maxItemCursors = 256;
 
+function managedListName(item: Record<string, unknown>): string | undefined {
+  for (const candidate of [item.listName, item.name, item.listType]) {
+    if (candidate === undefined || candidate === null || candidate === '') continue;
+    return typeof candidate === 'string' && validText(candidate, 200) ? candidate : undefined;
+  }
+  return undefined;
+}
+
 function managedList(item: Record<string, unknown>) {
-  if (!safeReference(item.listId) || typeof item.listName !== 'string' || !validText(item.listName, 200)) return undefined;
-  return { id: item.listId, name: item.listName,
+  const name = managedListName(item);
+  if (!safeReference(item.listId) || name === undefined) return undefined;
+  return { id: item.listId, name,
     ...(typeof item.listType === 'string' && validText(item.listType, 32) ? { type: item.listType } : {}),
     ...(version(item.version) ? { version: item.version } : {}) };
 }
@@ -163,8 +172,12 @@ export class PersonalService {
     private readonly options: PersonalOptions = {},
   ) {}
 
-  pendingOwnerReviews(principal: string): Array<{ id: string; summary: string; expiresAt: string }> {
+  pendingOwnerReviews(principal: string): Array<{ id: string; summary: string; expiresAt: string; clientId?: string }> {
     return this.ownerReviews?.list(principal, this.now()) ?? [];
+  }
+
+  ownerReviewHistory(principal: string) {
+    return this.ownerReviews?.history(principal, this.now()) ?? [];
   }
 
   pendingOwnerReviewCount(principal: string): number {
@@ -179,7 +192,9 @@ export class PersonalService {
     if (!record(inventory) || !Array.isArray(inventory.devices)) return false;
     const devices = inventory.devices.filter(record);
     if (devices.filter((device) => device.serialNumber === serial).length !== 1) return false;
-    const override = this.catalog?.().get(serial)?.personalNotifications;
+    const entry = this.catalog?.().get(serial);
+    if (entry?.disabled) return false;
+    const override = entry?.personalNotifications;
     if (override !== undefined) return override;
     return this.notificationTargets.includes(serial)
       || (this.notificationTargets.some((target) => target.toLowerCase() === name.toLowerCase())
@@ -218,10 +233,32 @@ export class PersonalService {
     return (await this.notificationInventory()).map(({ id, name }) => ({ id, name }));
   }
 
+  async notificationPolicyInventory() {
+    const body = await this.adapter.personalEchoDevices();
+    if (!record(body) || !Array.isArray(body.devices) || body.devices.length > 500) throw new Error('Inventory unavailable');
+    const devices = body.devices.filter(record);
+    const serials = devices.flatMap((device) => typeof device.serialNumber === 'string' ? [device.serialNumber] : []);
+    if (new Set(serials).size !== serials.length) throw new Error('Ambiguous notification inventory');
+    return devices.flatMap((device) => {
+      const { serialNumber: serial, deviceType, accountName: name } = device;
+      if (typeof serial !== 'string' || !validId(serial) || typeof deviceType !== 'string' || !validId(deviceType)
+        || typeof name !== 'string' || !validText(name, 100)) return [];
+      return [{
+        id: personalDeviceId(this.key, serial, deviceType), serial, name, online: device.online === true,
+        ownerAllowed: this.notificationAllowed(serial, name, body),
+        timerAvailable: typeof device.deviceOwnerCustomerId === 'string' && validId(device.deviceOwnerCustomerId),
+        writesEnabled: this.options.writesEnabled !== false,
+      }];
+    });
+  }
+
   async grantTargets(operation: GrantOperation) {
     if (this.options.writesEnabled === false) return { targets: [], complete: true };
     if (operation === 'add-item') {
       const lists = await this.listInventory();
+      if (lists.some((item) => typeof item.listName !== 'string' || !validText(item.listName, 200))) {
+        throw new Error('Lists unavailable');
+      }
       return { targets: lists.filter((item) => typeof item.listId === 'string' && validId(item.listId)).map((item) => managedList(item)!),
         complete: lists.length < 5000 };
     }
@@ -304,7 +341,8 @@ export class PersonalService {
     const metadata = { fetchedAt: this.now().toISOString(), cached: false as const };
     if (!Array.isArray(body)) return { ...metadata, source: 'not_array' as const };
     if (body.length > 5000) return { ...metadata, source: 'too_large' as const };
-    const counts = { total: body.length, nonObject: 0, invalidListId: 0, invalidListName: 0, alternateId: 0, alternateName: 0, duplicateListId: 0 };
+    const counts = { total: body.length, nonObject: 0, invalidListId: 0, invalidListName: 0, invalidResolvedName: 0,
+      alternateId: 0, alternateName: 0, duplicateListId: 0 };
     const ids = new Set<string>();
     for (const item of body) {
       if (!record(item)) { counts.nonObject++; continue; }
@@ -320,8 +358,9 @@ export class PersonalService {
         if ((typeof item.name === 'string' && validText(item.name, 200))
           || (typeof item.listType === 'string' && validText(item.listType, 200))) counts.alternateName++;
       }
+      if (managedListName(item) === undefined) counts.invalidResolvedName++;
     }
-    const validation = counts.nonObject || counts.invalidListId || counts.invalidListName
+    const validation = counts.nonObject || counts.invalidListId || counts.invalidResolvedName
       ? 'invalid_entries' : counts.duplicateListId ? 'duplicate_ids' : 'valid';
     return { ...metadata, source: 'array' as const, validation, counts };
   }

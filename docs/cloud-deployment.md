@@ -96,6 +96,23 @@ Client/provider confirmation may still be required, and accepted is not verified
   Unknown and disallowed devices get the same refusal. The journal and logs hold only a digest,
   the target count and the outcome, never the text or device names. `accepted` means Alexa took
   the request, not that it was heard.
+- Scheduled announcements use separate, default-off permissions. In `/admin/catalog`, select the
+  authenticated MCP connection under **Owner-approved standing grants**, review **Allow scheduled
+  announcements without another prompt**, and authorize selected speakers or groups, including
+  the named Everywhere group if desired. All assistants sharing that connection share
+  the grant. Return the policy to Ask or revoke it to stop using it. Existing speaker permissions,
+  Master Disabled, availability, and speech throttles still apply.
+  Alternatively, review an exact pending message, destination and time in **Scheduled announcement
+  approvals**; approve or cancel it there without a further chat interaction. `schedule_announcement`
+  requires a unique operation key and an ISO timestamp with an explicit UTC offset.
+  `get_scheduled_announcement_status` distinguishes Alexa acceptance from confirmed playback
+  (which is unavailable). Message text and destinations are encrypted in the persistent
+  journal; scheduled history is retained for 30 days. After restart, missed schedules are not played late; while
+  running, dispatch must begin within 60 seconds of the scheduled time. Cancellation remains available
+  until dispatch begins; a successful cancellation prevents the Alexa call. Coincident schedules are
+  processed independently. An interrupted dispatch is unknown and never automatically retried.
+  Everywhere is a named group, not a synonym for all individual
+  Echoes, and group membership changes invalidate the scheduled group.
 - `SPEAK_URGENT_REASONS` (comma-separated tokens, empty default, for example
   `emergency,security,safety,health,family,time_critical`) and `SPEAK_URGENT_LIMIT` (default 2 per
   10 minutes): a `speak` call with one of these `reason` values skips approval. The reason is
@@ -201,6 +218,9 @@ API (`/admin/api/*`) accepts only a token with the `admin` scope, which is grant
 page's own OAuth client (redirect URI `<PUBLIC_BASE_URL>/admin/catalog`) after owner sign-in, and is
 never advertised to MCP clients. Changes save immediately to `CATALOG_PATH`
 (default `/home/data/device-catalog.json`). The page can also import a whole catalog file.
+Catalog changes require the revision returned by `/admin/api/devices` in `If-Match`; stale
+edits or imports are refused and the page must be refreshed before trying again. Device edits
+send only changed fields, and backups are checked against the same revision before commit.
 
 Each entry has a category, an optional group, and an optional `operations` map that overrides
 the mode per operation (`power_on`, `power_off`, `brightness`, `open`, `close`, `stop`, `step`, `temperature`, `thermostat_mode`, `volume`, `mute`, each `allow`,

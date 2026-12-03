@@ -24,6 +24,10 @@ import { SubscriptionStore } from './events/subscriptions.js';
 import { DEFAULT_VOLUME_MAX, SHARED_SPEECH_LIMIT, SPEECH_429_COOLDOWN_MS, SpeechService, type SpeakPolicy } from './speech-service.js';
 import { SqliteJournal } from './sqlite-journal.js';
 import { UrgentVolume } from './urgent-volume.js';
+import { ScheduledAnnouncementService } from './scheduled-announcement-service.js';
+import { AllEchoAnnouncementService } from './all-echo-announcement-service.js';
+import { StandingGrantAdmin } from './standing-grant-admin.js';
+import { ManagementService } from './management-service.js';
 
 export interface ServiceConfig {
   port: number;
@@ -280,12 +284,23 @@ export async function buildService(config: ServiceConfig, deps: ServiceDeps): Pr
       policy: config.speakPolicy, targets: config.speakTargets, urgentReasons: config.speakUrgentReasons,
       urgentLimit: config.speakUrgentLimit, sharedLimit: config.speakSharedLimit,
       cooldownMs: config.speak429CooldownMs, volumeMax: config.speakVolumeMax, catalog: () => catalog.get(),
+      ...(grants ? { clientPermission: (context, echo, action) =>
+        grants.speechPermission(context.principal, context.client, echo.serial, action).mode } : {}),
       ...(grants && notificationKey ? {
         masterDisabled: (principal, echo) => !echo.deviceType
           || grants.masterDisabled(principal, personalDeviceId(notificationKey, echo.serial, echo.deviceType)),
       } : {}),
     }, approvals, undefined, urgentVolume)
     : undefined;
+  const scheduledStore = speech && grants && personalKey ? journal.scheduledAnnouncements(personalKey) : undefined;
+  const scheduledAnnouncements = scheduledStore && grants && speech
+    ? new ScheduledAnnouncementService(scheduledStore, grants, speech, undefined, `${config.publicBaseUrl}${ADMIN_PAGE_PATH}`) : undefined;
+  scheduledAnnouncements?.start();
+  const allEchoStore = speech && personalKey ? journal.allEchoAnnouncements(personalKey) : undefined;
+  const allEchoAnnouncements = allEchoStore && speech
+    ? new AllEchoAnnouncementService(allEchoStore, speech, async (id) => (await issuer.clientInfo(id))?.name,
+      `${config.publicBaseUrl}${ADMIN_PAGE_PATH}`) : undefined;
+  allEchoAnnouncements?.recover();
   // With ACTION_POLICY set and no device list, the modes alone decide; a list only narrows them.
   const allowedTargets = new Set(config.mutationTargets.length > 0 ? config.mutationTargets : ['*']);
   const mutations = mutates
@@ -300,6 +315,21 @@ export async function buildService(config: ServiceConfig, deps: ServiceDeps): Pr
       ? throttleBackup(createBlobBackup(config.catalogBackupUrl, config.catalogBackupContainer), 5 * 60 * 1000)
       : undefined);
   const catalogService = new CatalogService(catalog, journal, approvals, undefined, backup);
+  const grantConnections = grants ? async (owner: string) => {
+    const connections = await Promise.all(grants.connections(owner).map((id) => issuer.clientInfo(id)));
+    return connections.filter((connection) => connection !== undefined);
+  } : undefined;
+  const grantAdmin = grants && grantConnections
+    ? new StandingGrantAdmin(grants, personal, grantConnections, undefined, speech, catalogService) : undefined;
+  const managementApprovals = grants && personalKey ? journal.managementApprovals(personalKey, grants) : undefined;
+  const managementService = grants && managementApprovals
+    ? new ManagementService(grants, catalogService, journal, undefined, managementApprovals,
+      async (id) => (await issuer.clientInfo(id))?.name, `${config.publicBaseUrl}${ADMIN_PAGE_PATH}`, grantAdmin) : undefined;
+  managementService?.recover();
+  const managementCleanup = managementApprovals ? setInterval(() => {
+    try { managementApprovals.cleanupHistory(new Date()); scheduledStore?.cleanupHistory(new Date()); } catch { /* subsequent operations fail closed */ }
+  }, 60_000) : undefined;
+  managementCleanup?.unref();
 
   // Doorbell events: signed, content-free webhooks to the allowed callback hosts (see src/events).
   let delivery: Delivery | undefined;
@@ -339,11 +369,11 @@ export async function buildService(config: ServiceConfig, deps: ServiceDeps): Pr
     sessionHealth: deps.alexa.health,
     volumeRecovery: journal.volumeRecovery,
     ...(personal ? { personal } : {}),
-    ...(grants ? { grants, ownerAccountId: config.ownerAccountId,
-      grantConnections: async (owner: string) => {
-        const connections = await Promise.all(grants.connections(owner).map((id) => issuer.clientInfo(id)));
-        return connections.filter((connection) => connection !== undefined);
-      } } : {}),
+    ...(speech ? { speech } : {}),
+    ...(scheduledStore ? { scheduledAnnouncements: scheduledStore } : {}),
+    ...(allEchoAnnouncements ? { allEchoAnnouncements, ownerAccountId: config.ownerAccountId } : {}),
+    ...(managementService ? { managementService, ownerAccountId: config.ownerAccountId } : {}),
+    ...(grants && grantAdmin && grantConnections ? { grants, grantAdmin, grantConnections, ownerAccountId: config.ownerAccountId } : {}),
   });
   const server = createHttpServer({
     adapter: deps.alexa.port,
@@ -357,6 +387,7 @@ export async function buildService(config: ServiceConfig, deps: ServiceDeps): Pr
     },
     allowedOrigins: [],
     resourceMetadataUrl: `${config.publicBaseUrl}/.well-known/oauth-protected-resource`,
+    ownerManagedSettings: true,
     fallback: async (request, response) => {
       if (!(await admin(request, response))) await issuer.handle(request, response);
     },
@@ -365,6 +396,9 @@ export async function buildService(config: ServiceConfig, deps: ServiceDeps): Pr
     ...(personal ? { personal } : {}),
     personalWrites: config.personalWrites,
     ...(speech ? { speech, urgentReasons: config.speakUrgentReasons } : {}),
+    ...(scheduledAnnouncements ? { scheduledAnnouncements } : {}),
+    ...(allEchoAnnouncements ? { allEchoAnnouncements } : {}),
+    ...(grants && grantAdmin && managementService ? { management: { grants, admin: grantAdmin, catalog: catalogService, service: managementService } } : {}),
     ...(catalogEnabled ? { catalog: catalogService } : {}),
     ...(delivery ? { events: delivery } : {}),
     pendingApprovals: (principal, at) => journal.pendingApprovals(principal, at, APPROVAL_TTL_MS),
@@ -374,9 +408,11 @@ export async function buildService(config: ServiceConfig, deps: ServiceDeps): Pr
     server,
     close: () => {
       urgentVolume.close();
+      scheduledAnnouncements?.close();
       deps.alexa.stop();
       if (healthTimer) clearInterval(healthTimer);
       if (reviewCleanup) clearInterval(reviewCleanup);
+      if (managementCleanup) clearInterval(managementCleanup);
       void delivery?.stop();
       eventsStore?.close();
       oidcStore.close();

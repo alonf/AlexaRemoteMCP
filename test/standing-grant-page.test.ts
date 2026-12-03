@@ -47,6 +47,7 @@ test('grant UI defaults to Ask and reviews a shared Echo scope with explicit rec
         target: 'echo-a', client: 'client-a', masterDisabled: false,
         taskOverrides: { 'create-reminder': 'inherit', 'create-timer': 'inherit' },
       } };
+      if (path.endsWith('/speech-permissions?client=client-a')) return { ok: true, body: { devices: [] } };
       if (path.endsWith('/preview')) return { ok: true, body: {
         id: 'draft-a', client: 'client-a', policy: 'echo-notifications', mode: 'selected',
         targets: ['echo-a'], names: [{ id: 'echo-a', name: 'Office Echo' }], recurring: true,
@@ -74,7 +75,7 @@ test('grant UI defaults to Ask and reviews a shared Echo scope with explicit rec
   assert.deepEqual(calls[0], { method: 'POST', path: '/admin/api/personal-grants/preview', body: {
     client: 'client-a', policy: 'echo-notifications', mode: 'selected', targets: ['echo-a'], recurring: true,
   } });
-  assert.ok(nodes.some((node) => node.textContent.includes('echo-a')));
+  assert.ok(nodes.some((node) => node.textContent.includes('Office Echo')));
   assert.ok(nodes.some((node) => node.textContent.includes('Client-delegated context')));
   const confirmation = find('grant-echo-notifications-confirm');
   const activate = find('grant-echo-notifications-activate');
@@ -84,7 +85,7 @@ test('grant UI defaults to Ask and reviews a shared Echo scope with explicit rec
   await confirmation.onchange?.();
   await activate.onclick?.();
   assert.deepEqual(calls[1], { method: 'POST', path: '/admin/api/personal-grants/activate', body: { draftId: 'draft-a', confirmed: true } });
-  assert.ok(nodes.some((node) => node.textContent.includes('echo-notifications')));
+  assert.ok(nodes.some((node) => node.textContent.includes('reminder/timer creation')));
   assert.equal(nodes.filter((node) => node.id === 'echo-create-timer-override-0').at(-1)?.value, 'inherit');
 
   find('echo-master-disabled-0').checked = true;
@@ -97,4 +98,35 @@ test('grant UI defaults to Ask and reviews a shared Echo scope with explicit rec
   assert.deepEqual(calls.at(-1), { method: 'POST', path: '/admin/api/personal-grants/policy', body: {
     client: 'client-a', target: 'echo-a', task: 'create-timer', override: 'allow',
   } });
+});
+
+test('catalog export preserves metadata-only Echo entries and existing device entries', async () => {
+  const html = adminPage('test');
+  const start = html.indexOf("$('download').onclick =");
+  const end = html.indexOf("$('import').onchange", start);
+  assert.ok(start >= 0 && end > start);
+  const download = new Element();
+  let exported: Blob | undefined;
+  const context = {
+    $: () => download,
+    rows: [{ id: 'light', inCatalog: true, entry: { category: 'light', description: 'Existing comment' } }],
+    entryOf: (item: { entry: unknown }) => item.entry,
+    speakerRows: [
+      { id: 'echo', flags: {}, catalog: { category: 'other', room: 'Kitchen', floor: 'Ground', description: 'Keep me' } },
+      { id: 'unconfigured', flags: {} },
+    ],
+    document: { createElement: () => ({ href: '', download: '', click: () => undefined }) },
+    URL: { createObjectURL: (blob: Blob) => { exported = blob; return 'blob:synthetic'; } },
+    Blob,
+  };
+  runInNewContext(html.slice(start, end), context);
+  await download.onclick?.();
+  assert.ok(exported);
+  assert.deepEqual(JSON.parse(await exported.text()), {
+    version: 1,
+    devices: {
+      light: { category: 'light', description: 'Existing comment' },
+      echo: { category: 'other', room: 'Kitchen', floor: 'Ground', description: 'Keep me' },
+    },
+  });
 });

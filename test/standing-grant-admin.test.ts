@@ -11,16 +11,21 @@ import { SqliteJournal } from '../src/sqlite-journal.js';
 import { FakeAlexa } from './support/fake-alexa.js';
 import { exchange, fullFlow, startAuthServer } from './support/oauth-flow.js';
 import { StandingGrantAdmin } from '../src/standing-grant-admin.js';
+import { SpeechService } from '../src/speech-service.js';
 
 async function setup() {
   const key = Buffer.alloc(32, 31);
   const journal = new SqliteJournal(':memory:');
   const adapter = new FakeAlexa({
-    echo: { devices: [{ serialNumber: 'echo-a', deviceType: 'type-a', accountName: 'Synthetic Echo', online: true, deviceOwnerCustomerId: 'customer-a' }] },
+    echo: { devices: [{ serialNumber: 'echo-a', deviceType: 'type-a', accountName: 'Synthetic Echo', online: true, deviceOwnerCustomerId: 'customer-a', clusterMembers: [] }] },
     lists: [{ listId: 'list-a', listName: 'Synthetic List' }],
   });
   const personal = new PersonalService(adapter, journal, key, undefined, ['echo-a']);
   const catalog = new CatalogService(new CatalogStore(parseCatalog('{"version":1,"devices":{}}')), journal, undefined);
+  const grants = journal.standingGrants(key);
+  const speech = new SpeechService(adapter, journal, { policy: 'approve', targets: ['echo-a'],
+    clientPermission: (context, target, action) => grants.speechPermission(context.principal, context.client, target.serial, action).mode,
+  }, undefined);
   let base = '';
   const server = createServer((request, response) => { void handler(request, response); });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -31,7 +36,7 @@ async function setup() {
       if (!['Bearer owner', 'Bearer other-owner'].includes(request.headers.authorization ?? '')) return undefined;
       return { token: '', clientId: 'admin', scopes: ['admin'], extra: { principal: request.headers.authorization === 'Bearer owner' ? 'owner' : 'other-owner' } };
     },
-    grants: journal.standingGrants(key), ownerAccountId: 'owner',
+    grants, speech, ownerAccountId: 'owner',
     grantConnections: async () => [{ id: 'client-a', name: 'Synthetic Client' }],
   } as AdminOptions);
   const request = (path: string, method = 'GET', body?: unknown, overrides: Record<string, string> = {}) =>
@@ -39,8 +44,72 @@ async function setup() {
       method, headers: { authorization: 'Bearer owner', origin: base, 'content-type': 'application/json', ...overrides },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
-  return { request, journal, adapter, personal, base, stop: () => new Promise<void>((resolve) => server.close(() => { journal.close(); resolve(); })) };
+  return { request, journal, adapter, personal, speech, base, stop: () => new Promise<void>((resolve) => server.close(() => { journal.close(); resolve(); })) };
 }
+
+test('owner speech permission reads and edits share one connection-bound setting', async () => {
+  const s = await setup();
+  try {
+    const body = { client: 'client-a', target: 'echo-a', action: 'announce', mode: 'allow', revision: 0 };
+    assert.equal((await s.request('/speech-permissions', 'POST', body, { authorization: 'Bearer other-owner' })).status, 403);
+    assert.equal((await s.request('/speech-permissions', 'POST', body, { origin: 'https://evil.example' })).status, 403);
+    assert.equal((await s.request('/speech-permissions', 'POST', { ...body, client: 'unverified' })).status, 400);
+    assert.equal((await s.request('/speech-permissions', 'POST', body)).status, 200);
+    assert.equal((await s.request('/speech-permissions', 'POST', body)).status, 400);
+    const selected = await (await s.request('/speech-permissions?client=client-a')).json() as {
+      devices: Array<{ permissions: { announce: { mode: string; status: string; revision: number } } }>;
+    };
+    const all = await (await s.request('/speech-permissions')).json() as {
+      connections: Array<{ devices: typeof selected.devices }>;
+    };
+    assert.deepEqual(selected.devices[0]?.permissions.announce, all.connections[0]?.devices[0]?.permissions.announce);
+    assert.deepEqual(selected.devices[0]?.permissions.announce, {
+      mode: 'allow', revision: 1, status: 'Allowed', reason: 'Allowed by the connection setting and owner-wide restrictions.',
+    });
+    assert.equal((await s.speech.say({ principal: 'owner', client: 'client-a' }, {
+      text: 'Synthetic test', mode: 'announce', devices: ['echo-a'],
+    })).status, 'accepted');
+  } finally { await s.stop(); }
+});
+
+test('per-device notification and scheduled grants use existing scopes without widening other targets', async () => {
+  const s = await setup();
+  try {
+    const read = async () => (await (await s.request('/permission-matrix?client=client-a')).json()) as {
+      devices: Array<{ notification: { target: string; generalGrant: boolean; revision: number; reminder: { status: string }; timer: { status: string } };
+        scheduled: { target: string; standing: boolean; revision: number; status: string } }>;
+    };
+    const initial = (await read()).devices[0]!;
+    assert.equal(initial.notification.reminder.status, 'Ask');
+    assert.equal(initial.notification.timer.status, 'Ask');
+    assert.equal(initial.scheduled.status, 'Ask');
+    const grants = s.journal.standingGrants(Buffer.alloc(32, 31));
+    grants.replaceEchoGrant('owner', 'client-a', { mode: 'selected', targets: ['existing-target'], recurring: true }, new Date());
+    const grant = { client: 'client-a', policy: 'echo-notifications', target: initial.notification.target, allowed: true,
+      revision: grants.policyRevision('owner', 'client-a', 'echo-notifications') };
+    assert.equal((await s.request('/target-grant', 'POST', grant, { authorization: 'Bearer other-owner' })).status, 403);
+    assert.equal((await s.request('/target-grant', 'POST', grant)).status, 200);
+    assert.equal((await s.request('/target-grant', 'POST', grant)).status, 400);
+    const current = grants.listPolicies('owner').find((item) => item.policy === 'echo-notifications')!;
+    assert.deepEqual(current.targets, [initial.notification.target, 'existing-target'].sort());
+    assert.equal(current.recurring, true);
+    const after = (await read()).devices[0]!;
+    assert.equal(after.notification.generalGrant, true);
+    assert.equal(after.notification.reminder.status, 'Allowed');
+    assert.equal(after.notification.timer.status, 'Allowed');
+    assert.equal((await s.request('/policy', 'POST', { client: 'client-a', target: initial.notification.target,
+      task: 'create-timer', override: 'deny' })).status, 200);
+    assert.equal((await read()).devices[0]!.notification.timer.status, 'Off');
+    assert.equal((await s.request('/target-grant', 'POST', {
+      client: 'client-a', policy: 'scheduled-announcements', target: initial.scheduled.target, allowed: true, revision: initial.scheduled.revision,
+    })).status, 200);
+    assert.equal((await read()).devices[0]!.scheduled.status, 'Allowed');
+    const revision = (await read()).devices[0]!.notification.revision;
+    assert.equal((await s.request('/target-grant', 'POST', { ...grant, allowed: false, revision })).status, 200);
+    assert.deepEqual(grants.listPolicies('owner').find((item) => item.policy === 'echo-notifications')!.targets, ['existing-target']);
+    assert.equal(s.adapter.writes.length, 0);
+  } finally { await s.stop(); }
+});
 
 test('owner grant administration is default off, owner-only and strictly protects mutations', async () => {
   const s = await setup();
@@ -57,6 +126,25 @@ test('owner grant administration is default off, owner-only and strictly protect
     assert.equal((await s.request('/preview', 'POST', { ...scope, client: 'Synthetic Client' })).status, 400);
     assert.equal((await s.request('/preview', 'POST', { ...scope, recurring: true })).status, 400);
     assert.equal((await s.request('/preview', 'POST', { text: 'x'.repeat(512 * 1024) })).status, 413);
+    assert.equal(s.adapter.writes.length, 0);
+  } finally { await s.stop(); }
+});
+
+test('only the owner can label assistants sharing a verified connection without changing grants', async () => {
+  const s = await setup();
+  try {
+    const body = { client: 'client-a', labels: ['Albert', 'ChatGPT'] };
+    assert.equal((await s.request('/assistants', 'POST', body, { authorization: 'Bearer other-owner' })).status, 403);
+    assert.equal((await s.request('/assistants', 'POST', body, { origin: 'https://evil.example' })).status, 403);
+    assert.equal((await s.request('/assistants', 'POST', { ...body, client: 'unverified' })).status, 400);
+    assert.equal((await s.request('/assistants', 'POST', { ...body, labels: ['Same', 'same'] })).status, 400);
+    assert.equal((await s.request('/assistants', 'POST', body)).status, 200);
+    const scope = await (await s.request('/scope')).json() as { connections: Array<{ id: string; assistantLabels: string[] }> };
+    assert.deepEqual(scope.connections[0]?.assistantLabels, ['Albert', 'ChatGPT']);
+    assert.deepEqual(await (await s.request('')).json(), { grants: [] });
+    assert.equal((await s.request('/assistants', 'POST', { client: 'client-a', labels: [] })).status, 200);
+    const cleared = await (await s.request('/scope')).json() as { connections: Array<{ assistantLabels: string[] }> };
+    assert.deepEqual(cleared.connections[0]?.assistantLabels, []);
     assert.equal(s.adapter.writes.length, 0);
   } finally { await s.stop(); }
 });

@@ -300,6 +300,7 @@ test('owner web review survives restart, encrypts content, and permits exactly o
     const review = service.pendingOwnerReviews('owner')[0];
     assert.ok(review);
     assert.match(review.summary, /synthetic private list/);
+    assert.equal(review.clientId, owner.client);
     assert.equal(service.decideOwnerReview('other', review.id, true), false);
     assert.throws(() => journal.ensurePersonalKey('different'), /does not match/);
     journal.close();
@@ -308,7 +309,9 @@ test('owner web review survives restart, encrypts content, and permits exactly o
     journal = new SqliteJournal(path);
     service = make();
     assert.equal(service.pendingOwnerReviews('owner')[0]?.summary, review.summary);
+    assert.equal(service.pendingOwnerReviews('owner')[0]?.clientId, owner.client);
     assert.equal(service.decideOwnerReview('owner', review.id, true), true);
+    assert.equal(service.ownerReviewHistory('owner')[0]?.summary, review.summary);
     assert.equal(service.decideOwnerReview('owner', review.id, false), false);
     assert.equal(alexa.writes.length, 0);
     const otherClient = { ...owner, client: 'different-client' };
@@ -408,6 +411,32 @@ test('review material is cleared on decision or expiry and tombstones are remove
   } finally { journal.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('personal approval history is encrypted, owner-bound, retained for 30 days and cannot authorize a replay', () => {
+  const journal = new SqliteJournal(':memory:');
+  const store = journal.ownerReviews(key);
+  const now = new Date('2026-01-01T10:00:00Z');
+  try {
+    store.request(owner, 'request-hash', 'precondition', 'private action', now);
+    const review = store.list(owner.principal, now)[0]!;
+    const db = Reflect.get(journal, 'db') as { exec: (sql: string) => void; prepare: (sql: string) => { all: () => unknown } };
+    assert.doesNotMatch(JSON.stringify(db.prepare('SELECT * FROM personal_review_history').all()), /private action|synthetic-client/);
+    db.exec(`CREATE TRIGGER fail_personal_history BEFORE UPDATE ON personal_review_history
+      WHEN NEW.state = 'approved' BEGIN SELECT RAISE(ABORT, 'history failure'); END`);
+    assert.throws(() => store.decide(owner.principal, review.id, true, now));
+    assert.equal(store.status(owner, now), 'pending');
+    db.exec('DROP TRIGGER fail_personal_history');
+    assert.equal(store.decide(owner.principal, review.id, true, now), true);
+    assert.deepEqual(store.history('other', now), []);
+    assert.equal(store.history(owner.principal, now)[0]?.summary, 'private action');
+    assert.equal(store.history(owner.principal, now)[0]?.clientId, owner.client);
+    assert.equal(store.consume(owner, 'request-hash', 'precondition', now), true);
+    assert.equal(store.consume(owner, 'request-hash', 'precondition', now), false);
+    assert.equal(store.history(owner.principal, now)[0]?.state, 'consumed');
+    store.cleanup(new Date(now.getTime() + 30 * 24 * 60 * 60_000));
+    assert.equal(store.history(owner.principal, new Date(now.getTime() + 30 * 24 * 60 * 60_000)).length, 0);
+  } finally { journal.close(); }
+});
+
 test('a crash after the durable record is recovered as unknown without dispatch', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'personal-recovery-'));
   const path = join(dir, 'journal.sqlite');
@@ -495,6 +524,10 @@ test('per-Echo notification permissions override the legacy allowlist and revoke
     assert.equal(alexa.writes.length, 0);
     set({ 'echo-1': { category: 'other', personalNotifications: false }, 'echo-2': { category: 'other', personalNotifications: false } });
     assert.deepEqual(await service.notificationDevices(), []);
+    set({ 'echo-1': { category: 'other', personalNotifications: true, disabled: true } });
+    assert.deepEqual(await service.notificationDevices(), []);
+    assert.notEqual((await service.execute(owner, timer)).status, 'accepted');
+    assert.equal(alexa.writes.length, 0);
   } finally { journal.close(); }
 });
 
@@ -563,6 +596,62 @@ test('management reads preserve exact identity, bounded subsets and unknown item
   } finally { journal.close(); }
 });
 
+test('managed list reads accept bounded alternate names while preserving exact IDs and write safeguards', async () => {
+  const journal = new SqliteJournal(':memory:');
+  const lists: Array<Record<string, unknown>> = [
+    { listId: 'list-1', listName: 'Custom list' },
+    { listId: 'list-2', name: 'Alternate name' },
+    { listId: 'list-3', listType: 'SHOPPING' },
+  ];
+  const alexa = new FakeAlexa({ lists, listItems: { 'list-1': [{ itemId: 'item-1', itemName: 'Synthetic item' }] } });
+  const service = makeService(alexa, journal);
+  try {
+    const inventory = await service.managementLists();
+    assert.deepEqual(inventory.lists.map(({ id, name }) => ({ id, name })), [
+      { id: 'list-1', name: 'Custom list' }, { id: 'list-2', name: 'Alternate name' }, { id: 'list-3', name: 'SHOPPING' },
+    ]);
+    assert.equal((await service.managementList('list-2')).list.name, 'Alternate name');
+    assert.equal((await service.managementItemsPage(owner, 'list-1', 1)).items[0]?.id, 'item-1');
+    assert.equal((await service.managementItemPaginated('list-1', 'item-1')).item.id, 'item-1');
+    const diagnostic = await service.listInventoryDiagnostic();
+    assert.ok(diagnostic.source === 'array');
+    assert.equal(diagnostic.validation, 'valid');
+    assert.equal(diagnostic.counts.invalidListName, 2);
+    assert.equal(diagnostic.counts.alternateName, 2);
+    assert.equal(diagnostic.counts.invalidResolvedName, 0);
+    await assert.rejects(service.grantTargets('add-item'), /unavailable/);
+    assert.notEqual((await service.execute(owner, { kind: 'add-item', listId: 'list-2', text: 'Synthetic item' })).status, 'accepted');
+    assert.equal(alexa.writes.length, 0);
+    lists.push({ listId: 'list-2', name: 'Duplicate' });
+    await assert.rejects(service.managementLists(), /Ambiguous/);
+  } finally { journal.close(); }
+});
+
+test('alternate list names do not conceal malformed canonical names or invalid IDs', async () => {
+  const journal = new SqliteJournal(':memory:');
+  const lists: Array<Record<string, unknown>> = [{ listId: 'list-1', listName: 'Good' }];
+  const alexa = new FakeAlexa({ lists });
+  const service = makeService(alexa, journal);
+  try {
+    for (const invalid of [
+      { listId: 'list-2', listName: '\u0001bad', name: 'Safe' },
+      { listId: 'list-2', listName: ' '.repeat(2), listType: 'SAFE' },
+      { listId: 'list-2', listName: 'x'.repeat(201), name: 'Safe' },
+      { listId: 'list-2', listName: 42, name: 'Safe' },
+      { listId: 'list-2', name: '\u0001bad', listType: 'SAFE' },
+      { listId: '', name: 'Safe' },
+      { name: 'Safe' },
+    ]) {
+      lists[0] = invalid;
+      await assert.rejects(service.managementLists(), /unavailable/);
+      const diagnostic = await service.listInventoryDiagnostic();
+      assert.ok(diagnostic.source === 'array');
+      assert.equal(diagnostic.validation, 'invalid_entries');
+    }
+    assert.equal(alexa.writes.length, 0);
+  } finally { journal.close(); }
+});
+
 test('list inventory diagnostic reports bounded validation shapes without private values', async () => {
   const journal = new SqliteJournal(':memory:');
   const alexa = new FakeAlexa();
@@ -579,7 +668,8 @@ test('list inventory diagnostic reports bounded validation shapes without privat
     const result = await service.listInventoryDiagnostic();
     assert.deepEqual(result, {
       fetchedAt: '2026-01-01T00:00:00.000Z', cached: false, source: 'array', validation: 'invalid_entries',
-      counts: { total: 5, nonObject: 1, invalidListId: 2, invalidListName: 2, alternateId: 1, alternateName: 1, duplicateListId: 1 },
+      counts: { total: 5, nonObject: 1, invalidListId: 2, invalidListName: 2, invalidResolvedName: 1,
+        alternateId: 1, alternateName: 1, duplicateListId: 1 },
     });
     assert.doesNotMatch(JSON.stringify(result), /private/);
     await assert.rejects(service.managementLists(), /unavailable/);
