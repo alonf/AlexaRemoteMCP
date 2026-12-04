@@ -4,7 +4,7 @@ import type { SqliteJournal, OperationContext } from './sqlite-journal.js';
 import { hashArguments, type JournalRecord } from './journal.js';
 import type { PersonalWrite } from './personal-alexa-write.js';
 import {
-  normalizeNativeReminderRepeat, normalizeReminderRepeat, reminderInstant, reminderLocalParts, validTimeZone,
+  normalizeNativeReminderRepeat, normalizeReminderRepeat, reminderInstant, reminderLocalParts, reminderRecurrenceSource, validTimeZone,
   type NormalizedReminderRepeat, type ReminderRepeat,
 } from './personal-time.js';
 import type { OwnerReviewStore, ReviewResult } from './owner-review-store.js';
@@ -105,6 +105,7 @@ interface ManagedNotification {
   timeZone?: string;
   repeat?: NormalizedReminderRepeat;
   nextOccurrence?: { state: 'unknown'; reason: 'source_semantics_unavailable' };
+  recurrenceSource?: Record<string, unknown>;
   versionShape?: ReminderVersionShape;
 }
 
@@ -290,6 +291,7 @@ export class PersonalService {
         const label = type === 'Timer' ? item.timerLabel : item.reminderLabel;
         const localTime = typeof item.originalDate === 'string' && typeof item.originalTime === 'string'
           ? `${item.originalDate}T${item.originalTime}` : undefined;
+        const recurrenceSource = type === 'Reminder' ? reminderRecurrenceSource(item) : undefined;
         return {
           id: item.id, status: item.status,
           ...(typeof label === 'string' && validText(label, 200) ? { label } : {}),
@@ -303,6 +305,7 @@ export class PersonalService {
             ? { localTime } : {}),
           ...(type === 'Reminder' && timeZone ? { timeZone } : {}),
           ...(repeat ? { repeat } : {}),
+          ...(recurrenceSource ? { recurrenceSource } : {}),
           ...(repeat && repeat.state !== 'none' ? { nextOccurrence: unknownNextOccurrence } : {}),
         };
       });

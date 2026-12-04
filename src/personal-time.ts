@@ -110,6 +110,35 @@ export function normalizeNativeReminderRepeat(item: Record<string, unknown>): No
   return { state: 'recognized', pattern: 'weekly', weekdays: canonicalWeekdays, startDate: date, localTime: localTime[0] };
 }
 
+const boundedJson = (value: unknown, depth: number, budget: { left: number }): unknown => {
+  if (--budget.left < 0 || depth > 4) return undefined;
+  if (value === null || typeof value === 'boolean') return value;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : undefined;
+  if (typeof value === 'string') return value.slice(0, 64);
+  if (Array.isArray(value)) return value.slice(0, 16).map((entry) => boundedJson(entry, depth + 1, budget)).filter((entry) => entry !== undefined);
+  if (!isRecord(value)) return undefined;
+  const out: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value).slice(0, 24)) {
+    const bounded = boundedJson(entry, depth + 1, budget);
+    if (bounded !== undefined) out[key.slice(0, 48)] = bounded;
+  }
+  return out;
+};
+
+// Only the recurrence-related source fields, size-bounded, so a caller can interpret rules the parser does not recognize.
+export function reminderRecurrenceSource(item: Record<string, unknown>): Record<string, unknown> | undefined {
+  const present = item.isRecurring === true || (item.rRuleData !== undefined && item.rRuleData !== null)
+    || (item.recurringPattern !== undefined && item.recurringPattern !== null);
+  if (!present) return undefined;
+  const budget = { left: 200 };
+  const out: Record<string, unknown> = {};
+  for (const key of ['isRecurring', 'recurringPattern', 'rRuleData', 'originalDate', 'originalTime', 'alarmTime', 'timeZoneId']) {
+    const bounded = boundedJson(item[key], 0, budget);
+    if (bounded !== undefined) out[key] = bounded;
+  }
+  return out;
+}
+
 export function reminderInstant(value: string, timeZone: string): number | undefined {
   const match = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})(Z|[+-]\d{2}:\d{2})$/.exec(value);
   if (!match || timeZone.length === 0 || timeZone.length > 128) return undefined;

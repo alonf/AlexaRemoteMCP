@@ -43,7 +43,27 @@ test('legacy reminder summaries add recognized recurrence without inventing its 
     id: 'repeat-1', type: 'Reminder', status: 'ON', timeZone: 'Asia/Jerusalem',
     repeat: { state: 'recognized', pattern: 'weekly', weekdays: ['MO', 'WE'], startDate: '2026-01-05', localTime: '07:00:00.000' },
     nextOccurrence: { state: 'unknown', reason: 'source_semantics_unavailable' },
+    recurrenceSource: {
+      isRecurring: true, recurringPattern: null, rRuleData: {
+        frequency: 'WEEKLY', byWeekDays: ['MO', 'WE'], intervals: [1],
+        flexibleRecurringPatternType: 'EVERY_X_WEEKS', notificationTimes: ['07:00:00.000'],
+        recurStartDate: '2026-01-05', recurStartTime: '00:00:00.000',
+      }, alarmTime: Date.parse('2026-01-05T05:00:00Z'), timeZoneId: 'Asia/Jerusalem',
+    },
   }]);
+});
+
+test('recurrence source is allowlisted and bounded, and unrecognized rules still expose it', () => {
+  const [reminder] = summarizeReminders({ notifications: [{
+    id: 'repeat-2', type: 'Reminder', status: 'ON', isRecurring: true, timeZoneId: 'Asia/Jerusalem',
+    deviceSerialNumber: 'SER-1', customerId: 'secret-customer', reminderLabel: 'x',
+    rRuleData: { frequency: 'MONTHLY', intervals: [2], note: 'n'.repeat(500) },
+  }] });
+  assert.deepEqual(reminder?.repeat, { state: 'unknown' });
+  const source = JSON.stringify(reminder?.recurrenceSource);
+  assert.match(source, /MONTHLY/);
+  assert.doesNotMatch(source, /SER-1|secret-customer/);
+  assert.ok(source.length < 400);
 });
 
 async function serve(personalReads: boolean, personalWrites = false, notificationTargets: string[] = [], nativeApproval = false) {

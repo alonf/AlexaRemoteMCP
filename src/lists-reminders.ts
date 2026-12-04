@@ -1,4 +1,4 @@
-import { normalizeNativeReminderRepeat, validTimeZone, type NormalizedReminderRepeat } from './personal-time.js';
+import { normalizeNativeReminderRepeat, reminderRecurrenceSource, validTimeZone, type NormalizedReminderRepeat } from './personal-time.js';
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -28,6 +28,7 @@ export interface ReminderSummary {
   timeZone?: string;
   repeat?: NormalizedReminderRepeat;
   nextOccurrence?: { state: 'unknown'; reason: 'source_semantics_unavailable' };
+  recurrenceSource?: Record<string, unknown>;
 }
 
 // Upstream shapes are not guaranteed, so every field is read defensively and anything unexpected is dropped.
@@ -75,10 +76,12 @@ export function summarizeReminders(body: unknown, limit = 50): ReminderSummary[]
     const when = recurring ? undefined
       : date && time ? `${date}T${time}` : typeof raw.alarmTime === 'number' ? new Date(raw.alarmTime).toISOString() : undefined;
     const timeZone = type === 'Reminder' && validTimeZone(raw.timeZoneId) ? raw.timeZoneId : undefined;
+    const recurrenceSource = type === 'Reminder' ? reminderRecurrenceSource(raw) : undefined;
     return [{
       id, type, ...(label ? { label } : {}), ...(status ? { status } : {}),
       ...(when ? { when } : {}), ...(timeZone ? { timeZone } : {}),
       ...(repeat ? { repeat } : {}),
+      ...(recurrenceSource ? { recurrenceSource } : {}),
       ...(recurring ? { nextOccurrence: { state: 'unknown' as const, reason: 'source_semantics_unavailable' as const } } : {}),
     }];
   });
