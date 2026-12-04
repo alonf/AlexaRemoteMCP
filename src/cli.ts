@@ -2,7 +2,7 @@ import type { AlexaAdapter } from './alexa-adapter.js';
 import { checkApproval } from './approvals.js';
 import { DndProbe, type DndBackend, type DndValue, type SnapshotStore } from './dnd-probe.js';
 import type { DeviceDescriptor } from './excluded-devices.js';
-import { hashArguments, Journal } from './journal.js';
+import { hashArguments, Journal, journaledDispatch } from './journal.js';
 import { LoginSetup } from './login-setup.js';
 import { runMutationProbe } from './mutation-probe.js';
 import { normalizeSimpleBody, normalizeWrite, type Outcome } from './outcomes.js';
@@ -10,6 +10,8 @@ import { readDeviceState, readInventory } from './read-probes.js';
 import { routineDefinitionHash, runRoutineProbe } from './routine-probe.js';
 import { Labeler, sanitizeEvidence } from './sanitizer.js';
 import type { SessionManager } from './session-manager.js';
+import { runUrgentProof, urgentProofTemplates } from './urgent-proof.js';
+import { runUrgentProofRecovery, urgentProofRecoveryTemplates } from './urgent-proof-recovery.js';
 
 export interface Connected {
   adapter: AlexaAdapter;
@@ -86,6 +88,36 @@ export async function runCli(argv: string[], deps: CliDeps): Promise<number> {
         }], null, 2));
         return 0;
       }
+      case 'urgent-proof-template': {
+        const [target, scenario, runId] = rest;
+        const templates = urgentProofTemplates(target ?? '', scenario ?? '', runId ?? '');
+        if (!templates || rest.length !== 3) return await notRun('invalid_argument');
+        deps.print(JSON.stringify(templates, null, 2));
+        return 0;
+      }
+      case 'urgent-proof': {
+        const [target, scenario, runId] = rest;
+        if (rest.length !== 3) return await notRun('invalid_argument');
+        return await runUrgentProof({
+          target: target ?? '', scenario: scenario ?? '', runId: runId ?? '',
+          approvalFile: deps.approvalFile, connect: deps.connect, print: deps.print, now: deps.now,
+        });
+      }
+      case 'urgent-proof-recovery-template': {
+        const [target, recoveryId, checkId] = rest;
+        const templates = urgentProofRecoveryTemplates(target ?? '', recoveryId ?? '', checkId ?? '');
+        if (!templates || rest.length !== 3) return await notRun('invalid_argument');
+        deps.print(JSON.stringify(templates, null, 2));
+        return 0;
+      }
+      case 'urgent-proof-recovery': {
+        const [target, recoveryId, checkId] = rest;
+        if (rest.length !== 3) return await notRun('invalid_argument');
+        return await runUrgentProofRecovery({
+          target: target ?? '', recoveryId: recoveryId ?? '', checkId: checkId ?? '',
+          approvalFile: deps.approvalFile, connect: deps.connect, print: deps.print, now: deps.now,
+        });
+      }
       case 'status': {
         const records = await deps.journal.recover();
         const snapshot = await deps.snapshots.load();
@@ -158,6 +190,88 @@ export async function runCli(argv: string[], deps: CliDeps): Promise<number> {
       case 'state':
         await emit(await readDeviceState(adapter, rest[0] ?? '', deps.now(), rest[1]));
         return 0;
+      case 'player-volume':
+      case 'media-volume': {
+        const body = command === 'player-volume' ? await adapter.playerInfo(rest[0] ?? '') : await adapter.mediaInfo(rest[0] ?? '');
+        const player = isRecord(body) && isRecord(body.playerInfo) ? body.playerInfo : undefined;
+        const volume = command === 'media-volume' && isRecord(body) ? body.volume : player?.volume;
+        const level = isRecord(volume) ? volume.volume : volume;
+        const playback = typeof player?.state === 'string' && ['IDLE', 'PLAYING', 'PAUSED', 'STOPPED', 'FINISHED', 'BUFFER_UNDERRUN'].includes(player.state)
+          ? player.state : 'unknown';
+        const available = typeof level === 'number' && Number.isInteger(level) && level >= 0 && level <= 100;
+        const describe = (value: unknown) => value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value;
+        const shape = (value: unknown) => isRecord(value)
+          ? Object.fromEntries(['playerInfo', 'player', 'volume', 'volumeLevel', 'volumeSetting', 'state']
+            .filter((key) => Object.hasOwn(value, key)).map((key) => [key, describe(value[key])]))
+          : {};
+        // This projection contains only allowlisted states and a bounded number, never the player payload.
+        deps.print(JSON.stringify({
+          status: available ? 'candidate_reading' : 'volume_unavailable', playback,
+          ...(available ? { levelAlexa: level / 10 } : { diagnostics: { bodyType: describe(body), root: shape(body), player: shape(player) } }),
+        }));
+        return available ? 0 : 1;
+      }
+      case 'volume-sequence-test': {
+        const target = rest[0] ?? '';
+        const body = await adapter.mediaInfo(target);
+        const level = isRecord(body) ? body.volume : undefined;
+        if (level !== 10) {
+          deps.print(JSON.stringify({ status: 'not_dispatched', reason: 'initial_volume_not_1' }));
+          return 2;
+        }
+        const args = { boost: 70, beforeWait: 2, restore: 10, afterWait: 10, mode: 'announcement', text: 'This is an announcement volume test.' };
+        const result = await journaledDispatch(deps.journal, 'volume-sequence-test', args, [`speaker:${hashArguments(target)}`], async () =>
+          normalizeWrite(await adapter.testVolumeSequence(target), () => ({ status: 'accepted' })));
+        deps.print(JSON.stringify({ status: result.outcome.status }));
+        return result.outcome.status === 'accepted' ? 0 : 1;
+      }
+      case 'volume-write-test':
+      case 'volume-speech-test': {
+        const target = rest[0] ?? '';
+        const initial = await adapter.mediaInfo(target);
+        if (!isRecord(initial) || initial.volume !== 10) {
+          deps.print(JSON.stringify({ status: 'not_dispatched', reason: 'initial_volume_not_1' }));
+          return 2;
+        }
+        const targetHash = `speaker:${hashArguments(target)}`;
+        const dispatch = (level: number) => journaledDispatch(deps.journal, 'volume-write-test', { level }, [targetHash], async () =>
+          normalizeWrite(await adapter.setVolume(target, level), (body) =>
+            isRecord(body) && (body.success === false || (Array.isArray(body.errors) && body.errors.length > 0))
+              ? { status: 'failed' } : { status: 'accepted' }));
+        const readLevel = async () => {
+          try {
+            const body = await adapter.mediaInfo(target);
+            return isRecord(body) && typeof body.volume === 'number' && Number.isInteger(body.volume) && body.volume >= 0 && body.volume <= 100
+              ? body.volume / 10 : null;
+          } catch { return null; }
+        };
+        const boost = await dispatch(70);
+        if (boost.outcome.status === 'not_dispatched') {
+          deps.print(JSON.stringify({ status: 'not_dispatched', boost: boost.outcome.status }));
+          return 2;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        const observedBoost = await readLevel();
+        let announcement: string | undefined;
+        if (command === 'volume-speech-test') {
+          announcement = 'not_dispatched';
+          if (boost.outcome.status === 'accepted' && observedBoost === 7) {
+            const text = 'This is an announcement volume test.';
+            const result = await journaledDispatch(deps.journal, 'volume-speech-test', { mode: 'announce', text }, [targetHash], async () =>
+              normalizeWrite(await adapter.speak([target], 'announce', text), (body) =>
+                isRecord(body) && (body.success === false || (Array.isArray(body.errors) && body.errors.length > 0))
+                  ? { status: 'failed' } : { status: 'accepted' }));
+            announcement = result.outcome.status;
+            if (announcement !== 'not_dispatched') await new Promise((resolve) => setTimeout(resolve, 10000));
+          }
+        }
+        const restore = await dispatch(10);
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        const observedRestore = await readLevel();
+        deps.print(JSON.stringify({ status: 'finished', boost: boost.outcome.status, observedBoost, ...(announcement === undefined ? {} : { announcement }), restore: restore.outcome.status, observedRestore }));
+        return boost.outcome.status === 'accepted' && restore.outcome.status === 'accepted' && observedBoost === 7 && observedRestore === 1
+          && (announcement === undefined || announcement === 'accepted') ? 0 : 1;
+      }
       case 'discover':
         await adapter.discover();
         await emit({ status: 'discovery_requested' });
@@ -260,6 +374,16 @@ async function prepareLive(command: string | undefined, rest: string[], deps: Cl
     find: { probe: 'inventory-read', targets: ['inventory'], args: {} },
     discover: { probe: 'discovery', targets: ['smart-home'], args: {} },
     state: { probe: 'state-read', targets: [rest[0] ?? ''], args: { id: rest[0] } },
+    'player-volume': rest.length === 1 && rest[0]?.trim()
+      ? { probe: 'player-volume', targets: [rest[0]], args: {} } : undefined,
+    'media-volume': rest.length === 1 && rest[0]?.trim()
+      ? { probe: 'media-volume', targets: [rest[0]], args: {} } : undefined,
+    'volume-sequence-test': rest.length === 1 && rest[0]?.trim()
+      ? { probe: 'volume-sequence-test', targets: [rest[0]], args: { boost: 70, beforeWait: 2, restore: 10, afterWait: 10, mode: 'announcement', text: 'This is an announcement volume test.' } } : undefined,
+    'volume-write-test': rest.length === 1 && rest[0]?.trim()
+      ? { probe: 'volume-write-test', targets: [rest[0]], args: { boost: 70, restore: 10, waitSeconds: 2 } } : undefined,
+    'volume-speech-test': rest.length === 1 && rest[0]?.trim()
+      ? { probe: 'volume-speech-test', targets: [rest[0]], args: { boost: 70, restore: 10, waitSeconds: 2, restoreWaitSeconds: 10, mode: 'announce', text: 'This is an announcement volume test.' } } : undefined,
     shape: { probe: 'state-read', targets: [rest[0] ?? ''], args: { id: rest[0] } },
     'dnd-read': { probe: 'dnd-read', targets: ['dnd'], args: {} },
     'groups-shape': { probe: 'inventory-read', targets: ['inventory'], args: {} },
