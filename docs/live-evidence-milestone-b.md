@@ -121,3 +121,7 @@ Owner detail: the announcement chime played, followed by the spoken phrase.
 ## Urgent speak check, 2026-12-06
 
 Owner-approved, synthetic phrase, one Echo Show, reason `time_critical`. The call returned `accepted` without a confirmation prompt (urgent bypass). The owner heard the phrase at a raised volume (urgent boost). The owner observed the volume return to its earlier level afterwards (restore observed by ear, not measured).
+
+## Set volume check, 2026-12-06
+
+Owner-approved, one Echo Show. Each call returned `confirmation_required` first, then `accepted` after the confirmed repeat. Set 3 to 5 (`level` 50): owner observed the change. Restored 5 to 3 (`level` 30): owner observed the change. The owner's starting level was reported by the owner, since no MCP tool reads Echo volume.

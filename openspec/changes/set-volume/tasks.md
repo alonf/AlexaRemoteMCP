@@ -6,4 +6,4 @@
 ## 2. Verification
 
 - [x] 2.1 Tests: clamp, invalid level, target and offline refusals, approval, journal content
-- [ ] 2.2 Owner-approved live check on one Echo
+- [x] 2.2 Owner-approved live check on one Echo
