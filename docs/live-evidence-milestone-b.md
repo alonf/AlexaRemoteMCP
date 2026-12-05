@@ -94,3 +94,13 @@ Not yet recorded.
 - A live 429 retry. The retry path is covered by a unit test only.
 - Whether `unknown` outcomes from slow state reads occur in normal use; one local state read stalled for more than six
   minutes.
+
+## Read-only check from the cloud instance, 2026-12-06
+
+Owner-approved, read scope, via the OAuth cloud client. Sanitized; no names, IDs or content recorded.
+
+- `get_status`: session `usable`, no pending approvals.
+- `list_devices`: returned ok with a populated device list including a cover device.
+- `list_lists`: returned three lists, each with an ID and name.
+- `list_reminders`: returned reminders with id, type, label, status and schedule objects; the recurrence and version fields were null in the observed items.
+- Not covered: `get_list_items`, refresh from the cloud address, and any write.
