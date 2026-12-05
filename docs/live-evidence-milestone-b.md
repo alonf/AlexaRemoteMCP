@@ -120,4 +120,4 @@ Owner detail: the announcement chime played, followed by the spoken phrase.
 
 ## Urgent speak check, 2026-12-06
 
-Owner-approved, synthetic phrase, one Echo Show, reason `time_critical`. The call returned `accepted` without a confirmation prompt (urgent bypass). The owner heard the phrase at a raised volume (urgent boost). Volume restore afterwards was not independently verified in this check.
+Owner-approved, synthetic phrase, one Echo Show, reason `time_critical`. The call returned `accepted` without a confirmation prompt (urgent bypass). The owner heard the phrase at a raised volume (urgent boost). The owner observed the volume return to its earlier level afterwards (restore observed by ear, not measured).
