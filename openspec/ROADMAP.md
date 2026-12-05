@@ -7,7 +7,7 @@ Planning map from REQUIREMENTS.md (v0.1, unchanged and authoritative) to OpenSpe
 | Milestone | Status | Change |
 |---|---|---|
 | A: Connectivity proof (no public claims) | Planned | `establish-alexa-connectivity-proof` |
-| B: Secure vertical slice | Candidate | see B1–B4 |
+| B: Secure vertical slice | Delivered offline and merged (PR #1); live-account checks pending owner approval | `milestone-b-secure-vertical-slice` |
 | C: Functional completeness | Candidate | see C1–C9 |
 | D: Public single-instance MVP | Candidate | see D1–D4 |
 | E: Optional future HA | Out of MVP, deferred | §14; separate design only after stable single instance |

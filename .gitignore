@@ -104,3 +104,5 @@ Desktop.ini
 # Keep openspec/, .github/, .agents/ and .claude/ skills/commands versioned.
 # Keep source, tests, sanitized fixtures and package lockfiles versioned.
 # .gitignore does not protect already tracked files or replace secret scanning.
+
+.azure/
