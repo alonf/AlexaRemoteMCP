@@ -19,5 +19,5 @@
 
 - [x] 4.1 Tests: refused targets look identical; markup and over-length refused; approval binding to text/mode/targets; replay refused; rate limit; journal and log hold no text or device name; upstream refusal reported as failure
 - [x] 4.2 Lint, full tests and the secret scan
-- [ ] 4.3 Owner-approved live check: one short phrase on one named Echo (speak, then announce); record the sanitized outcome
+- [x] 4.3 Owner-approved live check: one short phrase on one named Echo (speak, then announce); record the sanitized outcome
 - [x] 4.4 Docs: `docs\cloud-deployment.md` (settings, privacy, limits) and the roadmap entry

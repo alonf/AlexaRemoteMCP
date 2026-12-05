@@ -112,3 +112,7 @@ Owner-approved, one synthetic phrase, one Echo Show (device name not recorded he
 ## Announce check, 2026-12-06 (not completed)
 
 Owner-approved, one synthetic phrase on one Echo Show. After the speak check, the first announce attempt returned `not_dispatched` after approval; cause not established (cloud app logging off, no Application Insights). Later attempts were rejected locally as `rate_limited` (shared limit of 2 speech requests per 10 minutes) before any Alexa request, including one about 13 minutes after the first attempt. Announce remains unverified; echo-announce-and-speak 4.3 stays open.
+
+## Announce check, 2026-12-06 (completed)
+
+After the speech 429 cooldown default was reduced to 1 minute (`SPEAK_429_COOLDOWN_MINUTES=1` on the cloud instance), one owner-confirmed announce of a synthetic phrase to one Echo Show returned `accepted` and the owner confirmed it played. The earlier `not_dispatched` was not diagnosed (no logs); it is consistent with an upstream 429 and the local cooldown, but that is unconfirmed.
