@@ -117,3 +117,7 @@ Owner-approved, one synthetic phrase on one Echo Show. After the speak check, th
 
 After the speech 429 cooldown default was reduced to 1 minute (`SPEAK_429_COOLDOWN_MINUTES=1` on the cloud instance), one owner-confirmed announce of a synthetic phrase to one Echo Show returned `accepted` and the owner confirmed it played. The earlier `not_dispatched` was not diagnosed (no logs); it is consistent with an upstream 429 and the local cooldown, but that is unconfirmed.
 Owner detail: the announcement chime played, followed by the spoken phrase.
+
+## Urgent speak check, 2026-12-06
+
+Owner-approved, synthetic phrase, one Echo Show, reason `time_critical`. The call returned `accepted` without a confirmation prompt (urgent bypass). The owner heard the phrase at a raised volume (urgent boost). Volume restore afterwards was not independently verified in this check.

@@ -12,5 +12,5 @@
 
 - [x] 3.1 Tests: listed reason skips approval; unlisted or empty list keeps approval; disallowed device, bad text and offline still refused; urgent limit with no fallback; event carries the reason only; journal holds no text
 - [x] 3.2 Lint, full tests and the secret scan
-- [ ] 3.3 Owner-approved live check with one test phrase and reason on one Echo
+- [x] 3.3 Owner-approved live check with one test phrase and reason on one Echo
 - [x] 3.4 Docs: `docs\cloud-deployment.md` and the roadmap entry
