@@ -108,3 +108,7 @@ Owner-approved, read scope, via the OAuth cloud client. Sanitized; no names, IDs
 ## Speak check, 2026-12-06
 
 Owner-approved, one synthetic phrase, one Echo Show (device name not recorded here). Native confirmation flow: first call returned `confirmation_required`; a call made inside the 3 s minimum delay was rejected as `confirmation_too_soon`; a confirmed repeat after the delay returned `accepted`. The owner heard the phrase. Covers `speak` mode `speak` only; announce, urgent and volume remain unverified.
+
+## Announce check, 2026-12-06 (not completed)
+
+Owner-approved, one synthetic phrase on one Echo Show. After the speak check, the first announce attempt returned `not_dispatched` after approval; cause not established (cloud app logging off, no Application Insights). Later attempts were rejected locally as `rate_limited` (shared limit of 2 speech requests per 10 minutes) before any Alexa request, including one about 13 minutes after the first attempt. Announce remains unverified; echo-announce-and-speak 4.3 stays open.
