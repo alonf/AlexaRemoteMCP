@@ -14,7 +14,7 @@ export const MAX_SPEECH_CHARS = 250;
 export const DEFAULT_VOLUME_MAX = 70;
 export const SPEECH_LIMIT = { count: 5, windowMs: 10 * 60_000 };
 export const SHARED_SPEECH_LIMIT = 2;
-export const SPEECH_429_COOLDOWN_MS = 15 * 60_000;
+export const SPEECH_429_COOLDOWN_MS = 60_000;
 
 export type SpeechRefusal = 'invalid_text' | 'invalid_level' | 'target_not_allowed' | 'device_offline' | 'rate_limited' | 'speech_off' | 'master_disabled' | ApprovalRefusal;
 

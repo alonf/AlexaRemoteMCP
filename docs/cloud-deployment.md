@@ -121,7 +121,7 @@ Client/provider confirmation may still be required, and accepted is not verified
   one publishes a `speech.urgent` event (reason only) and is journaled as `speech-urgent:<reason>`.
 - `SPEAK_SHARED_LIMIT` (default 2; 1-100) caps ordinary and urgent speech together per ten minutes,
   independently of their existing limits. Attempts and the upstream-429 cooldown persist in the
-  journal. `SPEAK_429_COOLDOWN_MINUTES` (default 15; 1-10080) is used when an upstream 429 has no
+  journal. `SPEAK_429_COOLDOWN_MINUTES` (default 1; 1-10080) is used when an upstream 429 has no
   usable `Retry-After`; a supplied delay is honored instead. The service refuses before a boost
   while throttled and does not automatically retry speech. These settings are local policy, not
   known Amazon quotas; other clients and separate local-proof journals are not counted.

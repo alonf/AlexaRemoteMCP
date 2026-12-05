@@ -41,7 +41,7 @@ test('missing required settings fail fast and name only the settings, never valu
 test('speech throttle settings have conservative defaults and reject invalid values', () => {
   const defaults = loadConfig(ENV);
   assert.equal(defaults.speakSharedLimit, 2);
-  assert.equal(defaults.speak429CooldownMs, 15 * 60_000);
+  assert.equal(defaults.speak429CooldownMs, 60_000);
   const configured = loadConfig({ ...ENV, SPEAK_SHARED_LIMIT: '3', SPEAK_429_COOLDOWN_MINUTES: '20' });
   assert.equal(configured.speakSharedLimit, 3);
   assert.equal(configured.speak429CooldownMs, 20 * 60_000);

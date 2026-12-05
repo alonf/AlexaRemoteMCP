@@ -417,10 +417,10 @@ test('a 429 persists a cooldown and rejects urgent speech before volume preparat
     journal = new SqliteJournal(path);
     const manager = { prepare: async () => { throw new Error('must not prepare a boost'); } } as unknown as UrgentVolume;
     service = new SpeechService(adapter, journal, settings, undefined, () => clock.at, manager);
-    clock.at = new Date(clock.at.getTime() + 14 * 60_000);
+    clock.at = new Date(clock.at.getTime() + 30_000);
     assert.deepEqual(await service.say(ctx, { ...request, reason: 'emergency' }), { status: 'rejected', reason: 'rate_limited' });
     assert.equal(adapter.writes.length, 1);
-    clock.at = new Date(clock.at.getTime() + 60_000);
+    clock.at = new Date(clock.at.getTime() + 30_000);
     service = new SpeechService(adapter, journal, settings, undefined, () => clock.at);
     assert.equal((await service.say(ctx, request)).status, 'not_dispatched');
     assert.equal(adapter.writes.length, 2);
