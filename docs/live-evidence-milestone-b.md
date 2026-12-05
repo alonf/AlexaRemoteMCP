@@ -104,3 +104,7 @@ Owner-approved, read scope, via the OAuth cloud client. Sanitized; no names, IDs
 - `list_lists`: returned three lists, each with an ID and name.
 - `list_reminders`: returned reminders with id, type, label, status and schedule objects; the recurrence and version fields were null in the observed items.
 - Not covered: `get_list_items`, refresh from the cloud address, and any write.
+
+## Speak check, 2026-12-06
+
+Owner-approved, one synthetic phrase, one Echo Show (device name not recorded here). Native confirmation flow: first call returned `confirmation_required`; a call made inside the 3 s minimum delay was rejected as `confirmation_too_soon`; a confirmed repeat after the delay returned `accepted`. The owner heard the phrase. Covers `speak` mode `speak` only; announce, urgent and volume remain unverified.
