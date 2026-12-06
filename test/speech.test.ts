@@ -523,6 +523,26 @@ test('get_volume reads an allowed Echo without approval, journaling or writes', 
   assert.equal(s.adapter.writes.length, 0);
 });
 
+test('get_volume refuses a group when a member is switched off, like set_volume', async () => {
+  const devices = [
+    { accountName: 'Kitchen', serialNumber: 'kitchen', online: true, clusterMembers: [] as string[] },
+    { accountName: 'Everywhere', serialNumber: 'group', online: true, deviceFamily: 'WHA', clusterMembers: ['kitchen'] },
+  ];
+  const adapter = new FakeAlexa({ echo: { devices } });
+  adapter.mediaVolume = async () => ({ status: 'available', level: 30, fetchedAt: 't', freshness: 'unknown' });
+  const journal = new SqliteJournal(':memory:');
+  const grants = journal.standingGrants(Buffer.alloc(32, 31));
+  const context = { principal: 'owner', client: 'client' };
+  const service = new SpeechService(adapter, journal, { policy: 'allow', targets: ['*'],
+    clientPermission: (ctx, target, action) => grants.speechPermission(ctx.principal, ctx.client, target.serial, action).mode,
+  }, undefined);
+  try {
+    assert.equal((await service.getVolume(context, { device: 'Everywhere' })).status, 'ok');
+    grants.setSpeechPermission('owner', 'client', 'kitchen', 'volume', 'off', 0, new Date());
+    assert.deepEqual(await service.getVolume(context, { device: 'Everywhere' }), { status: 'rejected', reason: 'target_not_allowed' });
+  } finally { journal.close(); }
+});
+
 test('set_volume needs approval when the policy is approve', async () => {
   const s = start('approve');
   const reply = await s.service.setVolume({ principal: 'owner', client: 'chatgpt' }, { device: 'Kitchen Echo', level: 30 }, { canElicit: false });

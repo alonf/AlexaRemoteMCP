@@ -169,18 +169,26 @@ export class SpeechService {
     | { status: 'unavailable' | 'rejected'; reason?: SpeechRefusal }> {
     if (this.settings.policy === 'off') return { status: 'rejected', reason: 'speech_off' };
     let echoes: Echo[];
-    try { echoes = echoesOf(await this.adapter.echoDevices()); }
-    catch { return { status: 'unavailable' }; }
+    let inventory: unknown;
+    try {
+      inventory = await this.adapter.echoDevices();
+      echoes = echoesOf(inventory);
+    } catch { return { status: 'unavailable' }; }
     const name = request.device.trim().toLowerCase();
-    const bySerial = name ? echoes.filter((e) => e.serial.toLowerCase() === name) : [];
-    const echo = bySerial.length === 1 ? bySerial[0]
-      : bySerial.length > 1 || !name ? undefined
-        : echoes.find((e) => e.name.toLowerCase() === name);
-    if (!echo || !this.allowed(echo, 'volume') || this.masterDisabled(context.principal, echo)
-      || this.clientMode(context, echo, 'volume') === 'off') {
+    const serialMatches = name ? echoes.filter((e) => e.serial.toLowerCase() === name) : [];
+    const echo = serialMatches.length === 1
+      ? (this.allowed(serialMatches[0]!, 'volume') ? serialMatches[0] : undefined)
+      : serialMatches.length > 1 ? undefined
+        : name ? echoes.find((e) => this.allowed(e, 'volume') && e.name.toLowerCase() === name) : undefined;
+    if (!echo) return { status: 'rejected', reason: 'target_not_allowed' };
+    const members = this.groupMembers(inventory, [echo], echoes);
+    if (!members) return { status: 'rejected', reason: 'target_not_allowed' };
+    const protectedTargets = [...new Map([echo, ...members].map((target) => [target.serial, target])).values()];
+    if (protectedTargets.some((target) => !target.online)) return { status: 'rejected', reason: 'device_offline' };
+    if (protectedTargets.some((target) => this.masterDisabled(context.principal, target)
+      || !this.allowed(target, 'volume') || this.clientMode(context, target, 'volume') === 'off')) {
       return { status: 'rejected', reason: 'target_not_allowed' };
     }
-    if (!echo.online) return { status: 'rejected', reason: 'device_offline' };
     try {
       const volume = await this.adapter.mediaVolume(echo.serial);
       if (volume.status !== 'available') return { status: 'unavailable' };
