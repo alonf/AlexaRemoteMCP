@@ -719,6 +719,20 @@ function buildMcpServer(options: HttpServerOptions, approval: ApprovalInput): Mc
           return asText({ speakers: await speech.speakers() });
         },
       );
+      server.registerTool(
+        'get_volume',
+        {
+          description: 'Read the current volume of one Echo from list_speakers, as an Alexa level 0-10. Read-only; the value may be slightly out of date, and unavailable means Alexa did not report one.',
+          inputSchema: { device: z.string().min(1).max(128) },
+        },
+        async (input: { device: string }, extra) => {
+          if (!hasScope(extra.authInfo, 'read')) return denied();
+          const principal = extra.authInfo?.extra?.principal;
+          if (typeof principal !== 'string') return denied();
+          const reply = await speech.getVolume({ principal, client: extra.authInfo?.clientId ?? 'unknown' }, { device: input.device });
+          return { ...(reply.status === 'ok' ? {} : { isError: true }), ...asText(reply) };
+        },
+      );
     }
     server.registerTool(
       'speak',

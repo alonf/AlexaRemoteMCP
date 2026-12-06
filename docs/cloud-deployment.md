@@ -89,7 +89,8 @@ Client/provider confirmation may still be required, and accepted is not verified
   go only to allowed HTTPS hosts resolving to public addresses, with no redirects. Logs hold the
   event, a hash of the client, the host and the status.
 - `SPEAK_POLICY` (`off` default, `approve` or `allow`) and `SPEAK_TARGETS` (comma-separated Echo
-  names or serials, `*` for all): enable `list_speakers` and `speak`, which say a plain text of
+  names or serials, `*` for all): enable `list_speakers`, `get_volume` (read-only volume of one
+  allowed Echo, Alexa level 0-10) and `speak`, which say a plain text of
   at most 250 characters on allowed Echo devices (`speak` on one, `announce` on several). With
   `approve` the owner approves the exact text and device first. Ordinary speech retains its
   five-per-ten-minute limit; the shared speech limit below can be lower.

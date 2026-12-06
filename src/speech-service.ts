@@ -161,6 +161,35 @@ export class SpeechService {
     return echoes.filter((e) => this.allowed(e) || this.allowed(e, 'volume')).map((e) => ({ name: e.name, online: e.online }));
   }
 
+  // Read-only: the volume Alexa reports for one allowed Echo, as an Alexa level 0-10. No approval, nothing is journaled.
+  async getVolume(
+    context: OperationContext,
+    request: { device: string },
+  ): Promise<{ status: 'ok'; levelAlexa: number; fetchedAt: string }
+    | { status: 'unavailable' | 'rejected'; reason?: SpeechRefusal }> {
+    if (this.settings.policy === 'off') return { status: 'rejected', reason: 'speech_off' };
+    let echoes: Echo[];
+    try { echoes = echoesOf(await this.adapter.echoDevices()); }
+    catch { return { status: 'unavailable' }; }
+    const name = request.device.trim().toLowerCase();
+    const bySerial = name ? echoes.filter((e) => e.serial.toLowerCase() === name) : [];
+    const echo = bySerial.length === 1 ? bySerial[0]
+      : bySerial.length > 1 || !name ? undefined
+        : echoes.find((e) => e.name.toLowerCase() === name);
+    if (!echo || !this.allowed(echo, 'volume') || this.masterDisabled(context.principal, echo)
+      || this.clientMode(context, echo, 'volume') === 'off') {
+      return { status: 'rejected', reason: 'target_not_allowed' };
+    }
+    if (!echo.online) return { status: 'rejected', reason: 'device_offline' };
+    try {
+      const volume = await this.adapter.mediaVolume(echo.serial);
+      if (volume.status !== 'available') return { status: 'unavailable' };
+      return { status: 'ok', levelAlexa: Math.round(volume.level / 10), fetchedAt: volume.fetchedAt };
+    } catch {
+      return { status: 'unavailable' };
+    }
+  }
+
   async permissionInventory(): Promise<Echo[]> {
     const body = await this.adapter.echoDevices();
     if (!isRecord(body) || !Array.isArray(body.devices) || body.devices.length > 500) throw new Error('Speaker inventory unavailable');

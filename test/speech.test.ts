@@ -511,6 +511,18 @@ test('set_volume clamps to the ceiling, validates level and target, and journals
   assert.doesNotMatch(rows, /Kitchen|SER-KITCHEN/);
 });
 
+test('get_volume reads an allowed Echo without approval, journaling or writes', async () => {
+  const s = start('approve');
+  const ctx = { principal: 'owner', client: 'chatgpt' };
+  s.adapter.mediaVolume = async () => ({ status: 'available', level: 30, fetchedAt: 't', freshness: 'unknown' });
+  assert.deepEqual(await s.service.getVolume(ctx, { device: 'Kitchen Echo' }), { status: 'ok', levelAlexa: 3, fetchedAt: 't' });
+  assert.deepEqual(await s.service.getVolume(ctx, { device: 'Hall Echo' }), { status: 'rejected', reason: 'target_not_allowed' });
+  assert.deepEqual(await s.service.getVolume(ctx, { device: 'Bedroom Echo' }), { status: 'rejected', reason: 'device_offline' });
+  s.adapter.mediaVolume = async () => ({ status: 'unavailable', fetchedAt: 't', freshness: 'unknown' });
+  assert.deepEqual(await s.service.getVolume(ctx, { device: 'Kitchen Echo' }), { status: 'unavailable' });
+  assert.equal(s.adapter.writes.length, 0);
+});
+
 test('set_volume needs approval when the policy is approve', async () => {
   const s = start('approve');
   const reply = await s.service.setVolume({ principal: 'owner', client: 'chatgpt' }, { device: 'Kitchen Echo', level: 30 }, { canElicit: false });
