@@ -1240,7 +1240,10 @@ function render() {
     }
     const note = document.createElement('input');
     note.type = 'text';
+    note.className = 'note';
+    note.dir = 'auto';
     note.maxLength = 300;
+    note.ariaLabel = 'Note for the agent for ' + d.name;
     note.value = d.description;
     note.onchange = () => { d.description = note.value; changed(d, { description: note.value.trim() || null }); };
     tr.insertCell().append(note);
@@ -1417,7 +1420,7 @@ table{border-collapse:collapse;width:100%;margin-top:8px}
 .table-wrap{overflow-x:auto}
 th,td{border-bottom:1px solid var(--cp-border);padding:6px;text-align:left;vertical-align:middle}
 th{background:var(--cp-surface-soft)}th.sortable{cursor:pointer}
-input[type=text]{width:100%;box-sizing:border-box}#q{max-width:260px}
+input[type=text]{width:100%;box-sizing:border-box}input[type=text].note{min-width:280px}#q{max-width:260px}
 .muted{color:var(--cp-text-muted)}.bad,.tag{color:var(--cp-danger)}
 .off{color:var(--cp-text-muted)}.tag,.tag2{display:inline-block}.tag2{color:var(--cp-text-soft)}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;font-family:Consolas,"Courier New",Courier,monospace}
