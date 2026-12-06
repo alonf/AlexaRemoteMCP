@@ -35,5 +35,5 @@
 ## 6. Owner-approved live checks
 
 - [ ] 6.1 With owner approval, verify an `approve` call from ChatGPT and from Claude, and record sanitized notes on whether each client supports the MRTR retry
-- [ ] 6.2 With owner approval, open and close one shutter through an approved call, and leave it in its original position
+- [x] 6.2 With owner approval, open and close one shutter through an approved call, and leave it in its original position
 - [ ] 6.3 Record the sanitized evidence in `docs\live-evidence-milestone-b.md` or a successor file

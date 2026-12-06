@@ -137,3 +137,7 @@ Owner-approved and watched, path clear, starting position closed. Open: `accepte
 ## Shutter approval check, 2026-12-07 (Office west shutter)
 
 Owner-approved and watched, path clear. With the device in the allow group, an open returned `accepted` with no prompt and the shutter opened. After the owner set the device to approve in the catalog page, a close returned `confirmation_required` (nothing moved); after the owner confirmed and the 3 s minimum delay passed, the repeat with the approval ID returned `accepted` and the owner observed the shutter closing. Final position matches the start (closed), confirmed closed by the owner. The per-action approval path is therefore verified for close; open under approval was not exercised because the first open ran under allow. An earlier edit attempt through the MCP catalog tool was refused with `owner_management_required`, as designed. Owner note: the catalog table autosaves with no save button, and the Note for the agent input is too narrow to use.
+
+## Shutter approved open and close cycle, 2026-12-07 (Office west shutter)
+
+Owner-approved and watched, path clear, starting position closed, device set to approve. Open: `confirmation_required`, then `accepted` after the owner confirmed; the owner observed it fully open. Close: `confirmation_required`, then `accepted` after the owner confirmed; the owner confirmed it closed. Final position matches the start. Verified through the cloud client with native-style confirmation, not through ChatGPT or Claude.
