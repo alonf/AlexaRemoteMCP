@@ -129,3 +129,7 @@ Owner-approved, one Echo Show. Each call returned `confirmation_required` first,
 ## Events wake check with ChatGPT, 2026-12-06
 
 Owner-approved pilot subscription for `approval.requested` and `action.completed`. One held volume change on one Echo Show was triggered at 19:28:26 (Israel time) and left unconfirmed; it expired unapproved and the volume was not changed. ChatGPT woke on its own at 19:28:31.864, about 6 s after the trigger; webhook delivery took about 111 ms from event timestamp to receipt. The event identified the held change but ChatGPT offered no in-chat Approve control and pointed the owner to the owner approvals panel. Not verified: approval completion after a wake, `action.completed` delivery, and the Claude approval path.
+
+## Shutter check, 2026-12-07 (Office south shutter)
+
+Owner-approved and watched, path clear, starting position closed. Open: `accepted` with no approval prompt (the shutter category is currently allow, not approve), and the owner observed it open fully. First close attempt after the open: `not_dispatched`, no Alexa request made, cause not established; the shutter stayed open. After a one-minute wait and an owner-approved manual retry with a new operation key: `accepted` and the owner observed it close. Final position matches the start. This does not yet cover the per-action approval path for shutters (mutation-approval-policy 6.2); the same pattern of a first write failing `not_dispatched` shortly after a previous write was seen earlier with announce.
