@@ -125,3 +125,7 @@ Owner-approved, synthetic phrase, one Echo Show, reason `time_critical`. The cal
 ## Set volume check, 2026-12-06
 
 Owner-approved, one Echo Show. Each call returned `confirmation_required` first, then `accepted` after the confirmed repeat. Set 3 to 5 (`level` 50): owner observed the change. Restored 5 to 3 (`level` 30): owner observed the change. The owner's starting level was reported by the owner, since no MCP tool reads Echo volume.
+
+## Events wake check with ChatGPT, 2026-12-06
+
+Owner-approved pilot subscription for `approval.requested` and `action.completed`. One held volume change on one Echo Show was triggered at 19:28:26 (Israel time) and left unconfirmed; it expired unapproved and the volume was not changed. ChatGPT woke on its own at 19:28:31.864, about 6 s after the trigger; webhook delivery took about 111 ms from event timestamp to receipt. The event identified the held change but ChatGPT offered no in-chat Approve control and pointed the owner to the owner approvals panel. Not verified: approval completion after a wake, `action.completed` delivery, and the Claude approval path.

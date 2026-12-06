@@ -21,5 +21,5 @@
 ## 4. Verification
 
 - [x] 4.1 Lint, full tests and the secret scan
-- [ ] 4.2 Owner-approved live check: ChatGPT subscribes; a held approval wakes it; record sanitized timings from the log
+- [ ] 4.2 Owner-approved live check: ChatGPT subscribes; a held approval wakes it; record sanitized timings from the log (Partial 2026-12-06: ChatGPT wake on approval.requested verified, about 6 s; approval completion and action.completed still open.)
 - [x] 4.3 Docs: `docs\cloud-deployment.md` (setting, events, privacy) and the security review
